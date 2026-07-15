@@ -2,36 +2,81 @@ name: Email to Google Sheets Automation
 
 on:
   schedule:
-    # 매일 한국 시간 오전 9시 5분 (UTC 23시 56분)에 실행
-    # 8시 시간대의 약 20~30분 지연을 계산하여 9시 정각 직후 완료 목표
-    - cron: 40 23 * * *
+    # 매일 00:37 UTC = 한국 시간 09:37 에 시작.
+    # GitHub 사정으로 수십 분 늦어질 수 있지만 예정보다 일찍 실행되지는 않으므로,
+    # 아침 heartbeat 메일(9시께 도착)이 쌓인 뒤에 도는 것이 보장된다. 별도 대기 로직 불필요.
+    # 실행 시각을 바꾸려면 아래 cron(UTC 기준)과 이 주석을 함께 고칠 것.
+    - cron: '37 0 * * *'
   workflow_dispatch: # 버튼 눌러서 수동 실행 가능하게 함
+
+permissions:
+  contents: read
+  actions: write # 마지막 단계(자동 실행 꺼짐 방지)에 필요
+
+# 예약 실행과 수동 실행이 겹쳐도 동시에 돌지 않게 (중복 기록 방지의 이중 안전장치)
+concurrency:
+  group: dia-daily
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
 
       - name: Install dependencies
-        run: |
-          pip install gspread oauth2client
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: python tests.py
 
       - name: Create credentials.json
+        env:
+          GCP_JSON: ${{ secrets.GCP_JSON }}
         run: |
-          cat << 'EOF' > credentials.json
-          ${{ secrets.GCP_JSON }}
-          EOF
+          if [ -z "$GCP_JSON" ]; then
+            echo '::error::GCP_JSON 비밀값이 비어 있습니다. 저장소 Settings → Secrets를 확인하세요.'
+            exit 1
+          fi
+          printf '%s' "$GCP_JSON" > credentials.json
 
       - name: Run script
         env:
           NAVER_ID: ${{ secrets.NAVER_ID }}
           NAVER_PW: ${{ secrets.NAVER_PW }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python dia.py
+
+      # 공개 저장소는 60일간 커밋이 없으면 GitHub가 예약 실행을 조용히 꺼버린다.
+      # 매 예약 실행마다 워크플로를 다시 켜서 '설치 후 방치'가 가능하게 유지한다.
+      - name: Keep scheduled workflow alive
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/run.yml/enable"
+
+      # 스크립트 밖(의존성 설치, 테스트 등)에서 실패해도 텔레그램으로 알린다.
+      # 스크립트 내부 오류는 dia.py가 직접 알리므로 여기서는 그 외 단계만 해당.
+      - name: Notify failure (Telegram)
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            curl -sS --max-time 20 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -d chat_id="${TG_CHAT_ID}" \
+              --data-urlencode text="🚨 DIA 수집 실패 (${{ github.repository }}) — Actions 탭에서 로그를 확인하세요. 문제를 고친 뒤 Run workflow로 재실행하면 이틀 이내 데이터는 자동으로 채워집니다." \
+              > /dev/null || echo "텔레그램 전송 실패"
+          else
+            echo "TG 시크릿 미설정 — 텔레그램 실패 알림 건너뜀"
+          fi
