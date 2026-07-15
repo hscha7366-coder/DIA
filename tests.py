@@ -4,9 +4,11 @@ import datetime
 from email.message import EmailMessage
 
 from dia import (
-    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, DEFAULT_SPEC, FIELDS, KST, THRESHOLDS,
-    check_thresholds, compute_usage, decode_subject, dedup_key, extract_value, get_body,
-    html_to_text, parse_fields, parse_mail_dt, parse_serial, parse_sheet_date, parse_spec,
+    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, COLUMNS, DEFAULT_SPEC, FIELDS, FW_PATTERN, KST,
+    MCDP_PATTERN, THRESHOLDS,
+    check_thresholds, compute_usage, decode_subject, dedup_key, extract_raw, extract_value,
+    get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
+    parse_sheet_date, parse_spec, pick_name, build_spec_map,
 )
 
 failures = []
@@ -43,12 +45,14 @@ check("H:M 0:00 → 0.0", extract_value(FIELDS['MB'], "MB: 0:00 H:M"), 0.0)
 check("시간 필드도 소수 입력 허용(5.5)", extract_value(FIELDS['MB'], "MB: 5.5"), 5.5)
 check("H:M 접미사 뒤 다음 필드로 안 넘어감", extract_value(FIELDS['HPP'], "HPP: 1674:18 H:M\nPF: 0:00"), 1674.3)
 
-# ── parse_fields: 12개 필드 일괄 추출 ──
-sample = "EVB: 1.1 RO: 2 HPP: 3 PF: 4.4 MB: 5.5 FF: 6 UV: 7 TOT: 8 CO: 9 CD: 10 INT: 11 WT: 12.5"
+# ── parse_fields: 전체 필드 일괄 추출 ──
+sample = "EVB: 1.1 RO: 2 HPP: 3 PF: 4.4 MB: 5.5 FF: 6 UV: 7 TOT: 8 CO: 9 CD: 10 CD2: 10.5 INT: 11 WT: 12.5"
 parsed = parse_fields(sample)
-check("12개 필드 전부 추출", sorted(k for k, v in parsed.items() if v is not None), sorted(FIELDS))
+check("모든 필드 추출", sorted(k for k, v in parsed.items() if v is not None), sorted(FIELDS))
 check("MB 값", parsed['MB'], 5.5)
 check("WT 값", parsed['WT'], 12.5)
+check("CD2 값(CD와 별도)", parsed['CD2'], 10.5)
+check("CD가 CD2에 오매치 안 됨", parsed['CD'], 10.0)
 
 # ── parse_fields: 실제 장비 메일 본문(H:M + uS/cm + 잡음 라인) ──
 real_body = (
@@ -63,8 +67,28 @@ check("실본문 HPP", rp['HPP'], 1674.3)
 check("실본문 TOT", rp['TOT'], 1696.3)
 check("실본문 CO", rp['CO'], 13.0)
 check("실본문 CD (CD2에 오매치 안 됨)", rp['CD'], 0.09)
+check("실본문 CD2 (별도 필드로 추출)", rp['CD2'], 0.0)
 check("실본문 INT (InT 대소문자 무시)", rp['INT'], 31.0)
 check("실본문 WT", rp['WT'], 26.5)
+
+# ── extract_raw: MCDP(앞자리 0 보존) / 펌웨어 줄 원문 ──
+check("MCDP 원문 문자열(앞자리 0 유지)", extract_raw(MCDP_PATTERN, real_body), "00016654")
+check("MCDP 없으면 None", extract_raw(MCDP_PATTERN, "MB: 0:00\nFF: 1:00"), None)
+fw_body = "TOT: 1696:18 H:M\nPN: 619550\n\nDIA22 V.1.3 08/05/25 (03be6d3d)\n"
+check("펌웨어 줄 전체 추출", extract_raw(FW_PATTERN, fw_body), "DIA22 V.1.3 08/05/25 (03be6d3d)")
+check("펌웨어 없으면 None", extract_raw(FW_PATTERN, "no version here"), None)
+
+# ── parse_name_from_body: 본문 머리글에서 거래처명(영문). NAME / NAME_SERIAL 두 형태 ──
+check("NAME_SERIAL 형태 → 끝의 _시리얼 제거",
+      parse_name_from_body("SCMIZ_Hospital_2314C23 | 15/07/26 - 3\n\nEVB: 0:00 H:M\n", "2314C23"), "SCMIZ_Hospital")
+check("NAME 단독 형태(시리얼 없음)",
+      parse_name_from_body("GIBBEUM_Hospital | 15/07/26 - 7\nEVB: 0:00\n", "2520C42"), "GIBBEUM_Hospital")
+check("공백/밑줄 포함 이름 + 선행 공백 제거",
+      parse_name_from_body(" Gupo Sungshim HP_78_c3 | 16/07/26 - 4\nEVB: 0:00\n", "2610C26"), "Gupo Sungshim HP_78_c3")
+check("끝의 _시리얼만 제거(중간 밑줄 유지)",
+      parse_name_from_body("WJ VIC_Hospital_c3_e4_2424C21 | 15/07/26 - 1\n", "2424C21"), "WJ VIC_Hospital_c3_e4")
+check("머리글에 파이프 없으면 None", parse_name_from_body("EVB: 0:00\nMB: 5\n", "2314C23"), None)
+check("빈 본문은 None", parse_name_from_body("", "2314C23"), None)
 
 # ── parse_serial ──
 check("기본 형식", parse_serial("DIA-A1234-heartbeat"), "A1234")
@@ -88,6 +112,27 @@ check("유럽식 소수점 콤마", parse_spec("45,5", "S1"), 45.5)
 check("단위 붙은 값", parse_spec("45kW", "S1"), 45.0)
 check("빈 칸은 기본값", parse_spec("", "S1"), DEFAULT_SPEC)
 check("해석 불가 오타는 기본값(크래시 금지)", parse_spec("45.0(v2.1)", "S1"), DEFAULT_SPEC)
+
+# ── pick_name: 거래처명 한글 우선 → 영문 → 미등록 ──
+check("한글 컬럼 우선", pick_name({'거래처명 (한글)': '리더스검진센터', '거래처명': 'Leaders Healthcare'}), '리더스검진센터')
+check("한글 비면 영문 폴백", pick_name({'거래처명 (한글)': '', '거래처명': 'Leaders Healthcare'}), 'Leaders Healthcare')
+check("한글 공백만이면 영문 폴백", pick_name({'거래처명 (한글)': '  ', '거래처명': 'Leaders'}), 'Leaders')
+check("둘 다 없으면 미등록", pick_name({}), '미등록')
+check("한글 컬럼만 있어도 동작", pick_name({'거래처명 (한글)': '중앙의료원'}), '중앙의료원')
+
+# ── build_spec_map: 중복 시리얼은 첫 행 사용 ──
+dup_records = [
+    {'시리얼번호': '2202C44', '장비스펙': '45', '거래처명 (한글)': '용인명주병원'},
+    {'시리얼번호': '2202C44', '장비스펙': '70', '거래처명 (한글)': '한강병원 1'},
+    {'시리얼번호': ' 1945C41 ', '장비스펙': '60', '거래처명 (한글)': '이화검진센터'},
+    {'시리얼번호': '', '장비스펙': '99', '거래처명 (한글)': '빈시리얼'},  # 무시돼야 함
+]
+sm = build_spec_map(dup_records)
+check("중복 시리얼 첫 행 거래처명", sm['2202C44']['name'], '용인명주병원')
+check("중복 시리얼 첫 행 스펙", sm['2202C44']['spec'], 45.0)
+check("시리얼 공백 제거 후 등록", sm['1945C41']['name'], '이화검진센터')
+check("빈 시리얼은 제외", '' in sm, False)
+check("등록 시리얼 수", len(sm), 2)
 
 # ── check_thresholds ──
 # 실제 THRESHOLDS는 사용자가 자유롭게 고치는 설정값이므로, 판정 로직은 고정 목록으로 검증한다.
@@ -172,10 +217,14 @@ check("빈 칸", parse_sheet_date(""), None)
 check("None", parse_sheet_date(None), None)
 check("무효 날짜(13월)", parse_sheet_date("2026-13-40"), None)
 
-# ── 열 스키마: 기존 시트 배치와의 호환 (바꾸면 과거 데이터 조회가 깨진다) ──
+# ── 열 스키마: 시트 배치와의 호환 (바꾸면 기존 행 읽기가 깨진다) ──
+# 신규 열 추가(MCDP=MB 옆, CD2=CD 옆, 펌웨어=맨 끝)로 MessageID 위치가 20→22로 이동.
 check("시리얼 열 위치(D열)", COL_SERIAL, 3)
 check("MB 열 위치(I열)", COL_MB, 8)
-check("MessageID는 맨 끝 열", COL_MSGID, 20)
+check("MCDP는 MB 바로 뒤", COLUMNS.index('MCDP'), 9)
+check("CD2는 CD 바로 뒤", COLUMNS.index('CD2'), 15)
+check("MessageID 열 위치(신규 열 반영 후)", COL_MSGID, 22)
+check("펌웨어가 맨 끝 열", COLUMNS.index('펌웨어'), len(COLUMNS) - 1)
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")

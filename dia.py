@@ -22,13 +22,15 @@ BASE_TEMP = 15        # 온도 보정 기준온도(도)
 TEMP_COEF = 0.03      # 온도 보정계수(도당 3%)
 PF_DIVISOR = 250      # PF 환산 상수
 DEFAULT_SPEC = 45.0   # 장비스펙 셀이 비어 있거나 해석 불가일 때 기본값
-WINDOW_HOURS = 48     # 수집 창(시간). 하루 실행이 실패해도 다음 날 자동으로 메꿔지도록 이틀치.
+WINDOW_HOURS = int(os.environ.get('WINDOW_HOURS') or 48)  # 수집 창(시간). 기본 이틀치. 재수집 땐 env로 넓힘.
+RAW_SHEET_TAB = 'RawData'   # 수집 데이터 탭 이름 (시트 탭명과 반드시 일치)
 
 # 통합RawData 열 순서. 시트의 열 구조와 이 목록은 항상 함께 바뀌어야 한다.
 COLUMNS = [
     '날짜', '요일', '거래처명', '시리얼번호',
-    'EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT', 'CO', 'CD', 'INT', 'WT',
-    '가동시간', '실사용량', 'PF환산', '이론사용량', 'MessageID',
+    'EVB', 'RO', 'HPP', 'PF', 'MB', 'MCDP', 'FF', 'UV', 'TOT',
+    'CO', 'CD', 'CD2', 'INT', 'WT',
+    '가동시간', '실사용량', 'PF환산', '이론사용량', 'MessageID', '펌웨어',
 ]
 COL_SERIAL = COLUMNS.index('시리얼번호')
 COL_MB = COLUMNS.index('MB')
@@ -40,11 +42,17 @@ COL_MSGID = COLUMNS.index('MessageID')
 #   - 수질/온도(CO/CD/INT/WT): '26,5', '0,09' 처럼 소수(콤마=소수점).
 # 숫자부는 최소 한 자리 숫자를 요구한다(빈 매치 금지).
 TIME_FIELDS = ('EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT')  # 시:분 카운터
-NUM_FIELDS = ('CO', 'CD', 'INT', 'WT')                             # 소수값
+NUM_FIELDS = ('CO', 'CD', 'CD2', 'INT', 'WT')                      # 소수값 (CD2=2차 처리수 전도도)
 HM = r'(\d+:\d+|\d+(?:[.,]\d+)*|[.,]\d+)'   # 시:분 또는 소수
 NUM = r'(\d+(?:[.,]\d+)*|[.,]\d+)'          # 소수만
 FIELDS = {name: rf'\b{name}\b\s*[:=]?\s*{HM}' for name in TIME_FIELDS}
 FIELDS.update({name: rf'\b{name}\b\s*[:=]?\s*{NUM}' for name in NUM_FIELDS})
+
+# 아래 두 값은 수치 환산 없이 원문 그대로 남긴다.
+#   MCDP: '00090685' 카운터 — 앞자리 0을 보존하려 문자열로 저장.
+#   펌웨어: 'DIA22 V.1.3 08/05/25 (03be6d3d)' 버전 줄 전체.
+MCDP_PATTERN = r'\bMCDP\b\s*[:=]?\s*(\d+)'
+FW_PATTERN = r'(DIA\d+\s+V\.[\d.]+\s+\d{1,2}/\d{1,2}/\d{2,4}\s+\([0-9A-Fa-f]+\))'
 
 # =========================================================
 #  텔레그램 알림 설정
@@ -168,7 +176,7 @@ def send_test_message():
         "📊 <b>DIA 일일 수집</b> (테스트)",
         "수집 8건 · 이상 1건 · 오프라인 0건",
         "\n⚠️ <b>이상 감지</b>",
-        "• [Leaders_healthcare] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
+        "• [리더스검진센터] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
         "\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>",
         "• [예시거래처] TEST-0000",
         "\n<i>dia.py --test-telegram 테스트 메시지입니다.</i>",
@@ -202,8 +210,34 @@ def extract_value(pattern, body):
 
 
 def parse_fields(body):
-    """본문에서 12개 필드를 한 번에 추출."""
+    """본문에서 수치 필드를 한 번에 추출."""
     return {name: extract_value(pattern, body) for name, pattern in FIELDS.items()}
+
+
+def extract_raw(pattern, body):
+    """본문에서 매치 그룹을 원문 문자열 그대로 반환(환산·형변환 없음). 못 찾으면 None."""
+    m = re.search(pattern, body, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def parse_name_from_body(body, serial):
+    """본문 첫 머리글에서 거래처명(영문)을 뽑는다. 못 찾으면 None.
+
+    머리글은 두 형태가 있다: 'NAME | 날짜 - n' 또는 'NAME_SERIAL | 날짜 - n'.
+    파이프(|) 앞을 이름으로 보고, 끝에 '_시리얼'이 붙어 있으면 떼어낸다.
+    거래처명은 메일이 스스로 담은 값만 쓴다(장비설정 조회 없음).
+    """
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if '|' not in line:            # 첫 머리글이 파이프 형식이 아니면 이름 없음
+            return None
+        name = line.split('|', 1)[0].strip()
+        if serial and name.endswith('_' + serial):
+            name = name[: -(len(serial) + 1)].strip()
+        return name or None
+    return None
 
 
 def parse_serial(subject):
@@ -299,6 +333,31 @@ def parse_spec(cell, serial):
     except ValueError:
         print(f"⚠️ 시리얼 {serial}의 장비스펙 값 {cell!r}을 해석하지 못해 기본값 {DEFAULT_SPEC}을 사용합니다.")
         return DEFAULT_SPEC
+
+
+# 장비설정 탭의 거래처명 컬럼. 한글 컬럼을 우선 쓰고, 비었으면 영문으로 폴백.
+NAME_COL_KR = '거래처명 (한글)'
+NAME_COL_EN = '거래처명'
+
+
+def pick_name(record):
+    """장비설정 한 행에서 거래처명을 고른다: 한글 우선 → 영문 → '미등록'."""
+    return (str(record.get(NAME_COL_KR, '')).strip()
+            or str(record.get(NAME_COL_EN, '')).strip()
+            or '미등록')
+
+
+def build_spec_map(records):
+    """장비설정 레코드로 시리얼 → {spec, name} 사전을 만든다.
+
+    같은 시리얼번호가 여러 행에 있으면 '첫 행'만 쓰고 뒤 행은 무시한다.
+    """
+    spec_map = {}
+    for d in records:
+        sn = str(d.get('시리얼번호', '')).strip()
+        if sn and sn not in spec_map:  # 첫 행 우선
+            spec_map[sn] = {'spec': parse_spec(d.get('장비스펙', ''), sn), 'name': pick_name(d)}
+    return spec_map
 
 
 def decode_subject(raw_subject):
@@ -413,15 +472,11 @@ def process_emails():
     doc = open_doc(gc)
     try:
         spec_sheet = doc.worksheet('장비설정')
-        raw_sheet = doc.worksheet('통합RawData')
+        raw_sheet = doc.worksheet(RAW_SHEET_TAB)
     except gspread.exceptions.WorksheetNotFound as e:
-        fail(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '통합RawData'인지 확인하세요.")
+        fail(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '{RAW_SHEET_TAB}'인지 확인하세요.")
 
-    spec_map = {}
-    for d in spec_sheet.get_all_records():
-        sn = str(d.get('시리얼번호', '')).strip()
-        if sn:
-            spec_map[sn] = {'spec': parse_spec(d.get('장비스펙', ''), sn), 'name': d.get('거래처명', '미등록')}
+    spec_map = build_spec_map(spec_sheet.get_all_records())
 
     existing_rows = raw_sheet.get_all_values()
     if not any(existing_rows):  # gspread는 빈 시트에서 [[]]를 돌려주므로 not existing_rows로는 못 잡는다
@@ -522,19 +577,19 @@ def process_emails():
                 curr_mb = values['MB']
                 device = spec_map.get(serial)
                 last = last_mb_map.get(serial)  # (날짜, MB) 또는 None
+                name = parse_name_from_body(body, serial) or '미등록'  # 거래처명: 메일 본문에서만(영문)
+                mcdp = extract_raw(MCDP_PATTERN, body)
+                firmware = extract_raw(FW_PATTERN, body)
 
                 if device is None:
-                    # 미등록/식별 실패 장비: 원시값만 기록. 장비설정에 등록하면 다음 실행부터 계산됨.
-                    print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 원시값만 기록합니다.")
-                    name = '미등록'
+                    # 장비설정에 스펙이 없어 사용량 계산 불가 — 원시값만 기록(거래처명은 메일에서 파싱).
+                    print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 사용량 없이 원시값만 기록합니다.")
                     diff_hours = actual_usage = pf_conv = theory = ''
                 elif last and mail_dt.date() < last[0]:
                     # 시트에 더 최신 기록이 있는 과거 메일(지연 도착): diff가 가짜 리셋을 만들므로 원시값만.
                     print(f"⚠️ 시트에 더 최신 기록이 있는 과거 메일: {serial} ({mail_dt.strftime('%Y-%m-%d')}) — 원시값만 기록합니다.")
-                    name = device['name']
                     diff_hours = actual_usage = pf_conv = theory = ''
                 else:
-                    name = device['name']
                     diff_hours, actual_usage, theory = compute_usage(
                         curr_mb, last[1] if last else None, values['WT'], device['spec'])
                     pf_conv = round(values['PF'] / PF_DIVISOR, 4) if values['PF'] is not None else ''
@@ -554,9 +609,9 @@ def process_emails():
                 all_final_data.append([
                     mail_dt.strftime('%Y-%m-%d'), mail_dt.strftime('%A'), name, serial,
                     cell(values['EVB']), cell(values['RO']), cell(values['HPP']), cell(values['PF']),
-                    curr_mb, cell(values['FF']), cell(values['UV']), cell(values['TOT']),
-                    cell(values['CO']), cell(values['CD']), cell(values['INT']), cell(values['WT']),
-                    diff_hours, actual_usage, pf_conv, theory, msg_id,
+                    curr_mb, cell(mcdp), cell(values['FF']), cell(values['UV']), cell(values['TOT']),
+                    cell(values['CO']), cell(values['CD']), cell(values['CD2']), cell(values['INT']), cell(values['WT']),
+                    diff_hours, actual_usage, pf_conv, theory, msg_id, cell(firmware),
                 ])
                 run_seen_ids.add(msg_id)
             except (imaplib.IMAP4.abort, OSError):
