@@ -10,7 +10,7 @@ from dia import (
     get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
     parse_sheet_date, parse_spec, pick_name, build_spec_map,
     parse_cli, resolve_window, build_run_notice, equipment_rows_to_add,
-    raw_header_matches, run_incomplete,
+    raw_header_matches, run_incomplete, unrecordable,
 )
 
 failures = []
@@ -332,6 +332,13 @@ check("오류 없음 → 완전(False)", run_incomplete(None, 0, 0), False)
 check("본문 스킵 1건 → 불완전(True, init 완료 아님)", run_incomplete(None, 0, 1), True)
 check("헤더 오류 → 불완전(True)", run_incomplete(None, 2, 0), True)
 check("연결 오류 → 불완전(True)", run_incomplete("conn lost", 0, 0), True)
+
+# ── unrecordable: 본문 없음/MB 없음이면 기록 불가(이 스킵도 body_errors로 집계 → init 불완전) ──
+check("빈 본문 → 기록 불가", unrecordable("", 5.0), True)
+check("공백뿐 본문 → 기록 불가", unrecordable("   \n\t", 5.0), True)
+check("MB 없으면(None) → 기록 불가", unrecordable("MB: ??", None), True)
+check("본문+MB 있으면 기록 가능", unrecordable("MB: 5", 5.0), False)
+check("MB 0.0도 기록 가능(None 아님)", unrecordable("MB: 0", 0.0), False)
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")

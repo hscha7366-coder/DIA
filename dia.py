@@ -443,7 +443,7 @@ def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, off
         if partial:
             return "\n".join([
                 f"⚠️ <b>DIA init 백필 중단</b> ({now.strftime('%Y-%m-%d')})",
-                f"{count}건 적재 후 연결 오류 — 재실행하면 나머지가 이어집니다{rng}",
+                f"{count}건 적재 · 일부 메일을 기록하지 못함 — 로그 확인, 일시적 원인이면 재실행 시 채워집니다{rng}",
             ])
         return "\n".join([
             f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
@@ -516,6 +516,15 @@ def run_incomplete(fetch_error, header_errors, body_errors):
     init 백필은 불완전하면 '완료'가 아니라 '중단'을 알리고 실패로 종료해 운영자 재실행을 유도한다.
     """
     return fetch_error is not None or bool(header_errors) or bool(body_errors)
+
+
+def unrecordable(body, mb):
+    """이 메일을 기록할 수 없는가 — 본문이 비었거나 MB 값이 없으면 True.
+
+    MB를 못 찾은 메일을 0.0으로 기록하면 다음 사용량 계산까지 오염되므로 기록하지 않고 건너뛴다.
+    이런 스킵도 init에서는 '불완전'으로 세어(run_incomplete), 백필이 완료로 오인되지 않게 한다.
+    """
+    return not str(body).strip() or mb is None
 
 
 # ─── 환경/인증 ───
@@ -722,7 +731,8 @@ def process_emails(mode='cron', since=None):
                 body = get_body(msg)
                 values = parse_fields(body)
 
-                if not body.strip() or values['MB'] is None:
+                if unrecordable(body, values['MB']):
+                    body_errors += 1  # 기록 못 한 메일도 스킵으로 집계 — init이 '완료'로 오인하지 않게
                     print(f"⚠️ 본문에서 MB 값을 찾지 못해 건너뜁니다 (제목: {subject})")
                     continue  # 0.0으로 잘못 기록하면 다음 날 사용량 계산까지 오염되므로 누락이 낫다
 
