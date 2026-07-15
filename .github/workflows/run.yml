@@ -1,0 +1,37 @@
+name: Email to Google Sheets Automation
+
+on:
+  schedule:
+    # 매일 한국 시간 오전 9시 5분 (UTC 23시 56분)에 실행
+    # 8시 시간대의 약 20~30분 지연을 계산하여 9시 정각 직후 완료 목표
+    - cron: 40 23 * * *
+  workflow_dispatch: # 버튼 눌러서 수동 실행 가능하게 함
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install gspread oauth2client
+
+      - name: Create credentials.json
+        run: |
+          cat << 'EOF' > credentials.json
+          ${{ secrets.GCP_JSON }}
+          EOF
+
+      - name: Run script
+        env:
+          NAVER_ID: ${{ secrets.NAVER_ID }}
+          NAVER_PW: ${{ secrets.NAVER_PW }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+        run: python dia.py
