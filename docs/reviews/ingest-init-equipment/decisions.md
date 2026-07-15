@@ -12,3 +12,7 @@ R-1 resolved — Equipment append failure not repairable by rerun (r2가 reconci
 R-2 resolved — concurrent cron/init serialization (r2가 shared concurrency group 반영 확인)
 R-3' accept — 검증 매트릭스를 결정적 순수함수 단언으로 재구성(resolve_window/build_run_notice/equipment_rows_to_add/parse_cli). 부분실패 복구는 equipment_rows_to_add에 복구 시리얼 입력→행 반환으로 결정적 증명. 남은 얇은 I/O 배선만 수동 스모크.
 WAIVED by user: 라운드 3 재리뷰 생략. R-3'은 MEDIUM(plan 문서) 수준이고, 결정 로직·복구 속성을 순수함수 단언으로 결정적으로 증명하도록 매트릭스 재구성함. 실계정 없이는 못 닫는 I/O 껍데기 스모크만 잔존 — 무거운 IMAP/gspread 모킹 도입은 확정된 시엄 결정에 반함. 사용자가 옵션 B 선택(2026-07-15).
+
+### structure r1
+
+S-1 accept — Partial init failures emit a success notice before failing (build_run_notice에 partial 파라미터 추가; init+부분실패→'백필 중단'(재실행 안내), '완료' 아님; process_emails가 partial=fetch_error 전달; 순수 회귀 고정). fix: a6a2d93

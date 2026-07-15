@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "structure",
+  "verdict": "needs-attention",
+  "summary": "Do not ship: the walking skeleton models a partially failed init run as completed before exposing the failure, creating a misleading outcome seam that the workflow increment will inherit.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": null,
+  "reviewedFileCount": 19,
+  "target": "branch diff against main",
+  "reviewedSha": "b9c7a49fd7c1867c27dedcdd2c65fcc43f560afa",
+  "reviewedTree": "c5c09d5c3c0c908b37f876233b898601ae850ab9",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 1,
+  "planFindingCount": 0,
+  "triage": "review-gate SKILL.md rules govern: render EVERY finding as a full table row, the human decides each row (accept/reject/defer/question — free text), echo back before applying, max 2 rounds, append decisions.md and COMMIT it with this artifact.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Partial init failures emit a success notice before failing",
+      "body": "When an IMAP connection fails after some messages have been processed, the code preserves and appends the partial rows, then unconditionally sends the init “백필 완료” notice. Only afterward does it exit with failure. The upcoming workflow error handler may therefore send a second error notification, but cannot retract the false completion notice. Operators can treat an incomplete backfill as complete, and every later workflow will inherit this ambiguous terminal-outcome contract.",
+      "file": "dia.py",
+      "line_start": 730,
+      "line_end": 741,
+      "confidence": 0.98,
+      "recommendation": "Represent the run outcome explicitly (success versus partial failure) and pass it to the notification seam. On partial failure, preserve appended rows but send only a partial-failure/error notice containing the written count and rerun guidance; add a pure public-seam test for that outcome.",
+      "isPlanFinding": false
+    }
+  ],
+  "next_steps": [
+    "Fix the terminal-outcome notification seam before building the workflow split.",
+    "Add a regression test proving partial init failure cannot produce “백필 완료” messaging."
+  ]
+}
