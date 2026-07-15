@@ -1,0 +1,59 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "plan",
+  "verdict": "needs-attention",
+  "summary": "Do not slice or implement yet. The plan has a retry hole that can permanently miss equipment rows, leaves cross-workflow concurrency unsafe, and excludes the critical orchestration from concrete testing.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": true,
+  "reviewedFileCount": 3,
+  "target": "working tree diff",
+  "reviewedSha": "059427b7d3e095b3667ba5c3c53a6c30678f8bf9",
+  "reviewedTree": "ddad2b89ae69dae275c62e68b45d304d0442ce30",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 3,
+  "planFindingCount": 3,
+  "triage": "review-gate SKILL.md rules govern: render EVERY finding as a full table row, the human decides each row (accept/reject/defer/question — free text), echo back before applying, max 2 rounds, append decisions.md and COMMIT it with this artifact.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Equipment append failure cannot be repaired by rerunning init",
+      "body": "The plan discovers missing equipment only while processing non-deduplicated mail, appends RawData, and defers equipment insertion until the end. If RawData succeeds but the equipment append fails, a rerun will deduplicate those emails before rediscovering their serials. The promised retry/idempotency behavior can therefore leave equipment permanently unregistered, preventing later usage calculation.",
+      "file": "docs/reviews/ingest-init-equipment/prd.md",
+      "line_start": 91,
+      "line_end": 99,
+      "confidence": 0.98,
+      "recommendation": "Settle an atomic or repairable ordering: append/upsert equipment before committing RawData, derive missing equipment from both new and existing RawData on every run, or add a reconciliation phase that independently repairs equipment settings after partial failure. Add an acceptance test for failure between the two writes followed by rerun.",
+      "isPlanFinding": true
+    },
+    {
+      "severity": "high",
+      "title": "Open question: How are concurrent cron and init runs serialized?",
+      "body": "The plan creates two independently runnable workflows but does not specify a shared concurrency group or another cross-run lock. Both can read the same RawData/equipment snapshots, conclude the same mail and serial are absent, and append duplicates. Per-run `existing_serials` and in-memory dedup only protect one execution; they do not make the read-then-append sequence atomic across workflows.",
+      "file": "docs/reviews/ingest-init-equipment/prd.md",
+      "line_start": 77,
+      "line_end": 94,
+      "confidence": 0.95,
+      "recommendation": "Specify one shared GitHub Actions concurrency group for cron and init, or define datastore-level atomic uniqueness/upsert semantics. Verify overlap behavior with an acceptance case where both modes start from the same sheet snapshot.",
+      "isPlanFinding": true
+    },
+    {
+      "severity": "medium",
+      "title": "Critical mode wiring has no reproducible acceptance procedure",
+      "body": "The plan explicitly excludes tests for workflow inputs, argv parsing, window application, report suppression, and batch append invocation—the exact wiring that delivers most user stories—and replaces them with `/verify` and an unspecified manual run. A competent implementation could pass every proposed pure-function test while init still invokes cron mode, ignores `since`, emits alerts, or never appends equipment.",
+      "file": "docs/reviews/ingest-init-equipment/prd.md",
+      "line_start": 118,
+      "line_end": 119,
+      "confidence": 0.93,
+      "recommendation": "Define a reproducible verification matrix with commands, fixtures/fakes, and observable assertions for both workflows and modes. At minimum cover empty/valid/invalid `since`, full-scan versus cron windows, alert suppression, equipment append invocation, partial failure, and workflow trigger/concurrency configuration.",
+      "isPlanFinding": true
+    }
+  ],
+  "next_steps": [
+    "Resolve the RawData/equipment partial-failure ordering before issue slicing.",
+    "Specify cross-workflow serialization or atomic upserts.",
+    "Replace the vague manual verification step with an executable acceptance matrix."
+  ]
+}

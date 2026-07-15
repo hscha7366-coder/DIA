@@ -1,0 +1,14 @@
+# Review Decision Log — ingest-init-equipment
+
+### plan r1
+
+R-1 accept — Equipment append failure cannot be repaired by rerunning init (reconciliation: 누락 장비를 RawData 전체 시리얼 union − spec_map에서 도출, 자가복구·멱등)
+R-2 accept — Open question: How are concurrent cron and init runs serialized? (cron.yml·init.yml 동일 concurrency group `dia-collect` + cancel-in-progress: false)
+R-3 accept — Critical mode wiring has no reproducible acceptance procedure (argv→(mode,since)를 순수 parse_cli로 상향 + 구체 검증 매트릭스; 무거운 IMAP/gspread fakes는 도입 안 함 — 시엄 결정 유지)
+
+### plan r2
+
+R-1 resolved — Equipment append failure not repairable by rerun (r2가 reconciliation 반영 확인)
+R-2 resolved — concurrent cron/init serialization (r2가 shared concurrency group 반영 확인)
+R-3' accept — 검증 매트릭스를 결정적 순수함수 단언으로 재구성(resolve_window/build_run_notice/equipment_rows_to_add/parse_cli). 부분실패 복구는 equipment_rows_to_add에 복구 시리얼 입력→행 반환으로 결정적 증명. 남은 얇은 I/O 배선만 수동 스모크.
+WAIVED by user: 라운드 3 재리뷰 생략. R-3'은 MEDIUM(plan 문서) 수준이고, 결정 로직·복구 속성을 순수함수 단언으로 결정적으로 증명하도록 매트릭스 재구성함. 실계정 없이는 못 닫는 I/O 껍데기 스모크만 잔존 — 무거운 IMAP/gspread 모킹 도입은 확정된 시엄 결정에 반함. 사용자가 옵션 B 선택(2026-07-15).
