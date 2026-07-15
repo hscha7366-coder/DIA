@@ -274,6 +274,14 @@ check("cron 통지: 이상 감지 섹션", '이상 감지' in cron_notice, True)
 check("cron 통지: 오프라인 섹션", '오프라인 (오늘 heartbeat 없음)' in cron_notice, True)
 check("cron 통지: offline_skip 표시",
       '오프라인 판정 생략(연결 오류)' in build_run_notice('cron', brn_now, 0, offline_skip='판정 생략(연결 오류)'), True)
+# 부분 실패(중간 연결 오류) init은 '완료'로 오인되지 않게 '중단' 통지를 낸다 (structure gate S-1)
+init_partial = build_run_notice('init', brn_now, 5, window_desc='전체', partial=True)
+check("init 부분실패: '백필 완료' 문구 없음", '백필 완료' in init_partial, False)
+check("init 부분실패: 중단 표시", '중단' in init_partial, True)
+check("init 부분실패: 재실행 안내", '재실행' in init_partial, True)
+check("init 부분실패: 적재 건수 표시", '5건' in init_partial, True)
+check("init 성공(partial=False)은 완료 통지",
+      '백필 완료' in build_run_notice('init', brn_now, 5, window_desc='전체', partial=False), True)
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")

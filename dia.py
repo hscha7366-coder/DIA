@@ -423,15 +423,23 @@ def resolve_window(mode, since, now):
     return f'(SINCE {search_date})', cutoff
 
 
-def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, offline_skip=None, window_desc=None):
+def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, offline_skip=None,
+                     window_desc=None, partial=False):
     """실행 종료 텔레그램 텍스트를 만든다.
 
     - init: 간단한 백필 완료 통지만(이상·오프라인 라인 없음 — 대량 백필의 4096자 폭주 방지).
-    - cron: 기존 일일 요약(수집/이상/오프라인 + 상세 라인).
+    - cron: 기존 일일 요약(수집/이상/오프라인 + 상세 라인). '수집 N건'은 사실이라 partial과 무관.
+    partial=True(중간 연결 오류 등 부분 실패)면 init은 '완료' 대신 '중단' 통지를 낸다 —
+    미완성 백필이 완료로 오인되어 운영자가 재실행을 놓치지 않게.
     alert_lines/offline_lines는 이미 HTML 이스케이프된 문자열 목록으로 받는다.
     """
     if mode == 'init':
         rng = f" (범위: {window_desc})" if window_desc else ""
+        if partial:
+            return "\n".join([
+                f"⚠️ <b>DIA init 백필 중단</b> ({now.strftime('%Y-%m-%d')})",
+                f"{count}건 적재 후 연결 오류 — 재실행하면 나머지가 이어집니다{rng}",
+            ])
         return "\n".join([
             f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
             f"신규 적재 {count}건{rng}",
@@ -727,10 +735,12 @@ def process_emails(mode='cron', since=None):
             offline = sorted(set(spec_map.keys()) - seen_serials)
         offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
-    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=백필 완료 통지) ---
+    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=완료 또는 부분실패 시 중단 통지) ---
+    # 부분 실패(중간 연결 오류)면 init이 '백필 완료'로 오인되지 않게 '중단' 통지를 보낸다.
     window_desc = ('전체' if since is None else f'{since}~') if mode == 'init' else None
     send_telegram(build_run_notice(
-        mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc))
+        mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc,
+        partial=fetch_error is not None))
 
     record_last_run(doc, now)
 
