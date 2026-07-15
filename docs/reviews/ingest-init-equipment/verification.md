@@ -1,15 +1,15 @@
 # Verification — ingest-init-equipment
 
-- Verified at: HEAD `abce40ac38697941408648cffee4abf023bc4946` · tree `5b709efc08fe4f6660e971e01be757b306a75f83`
+- Verified at: HEAD `52619445f80b3728e990ee8468e2f753f2da07ef` · tree `7192d2568ad27d4ebd4b86120b408b10c2217888`
 - Branch: `feat/ingest-init-equipment` · base `main`
 - Issues: #01 init 모드 골격 / #02 워크플로우 분리·동시성 / #03 장비설정 reconciliation — **모두 done**
-- Gate 결과: plan ✅(waiver, r2) · structure ✅(r2 approve) · release r1 needs-attention→3건 반영(abce40a), r2 재검증 대기
+- Gate 결과: plan ✅(waiver) · structure ✅(r2 approve) · release ✅(r1 3건+r2 RL-3' 반영, 라이브 스모크·라운드3 waiver) — **세 게이트 통과**
 
 ## 결정적(자동) 검증 — 이 환경에서 실행됨
 
 | 항목 | 명령 | 결과 |
 |---|---|---|
-| 순수함수 회귀 스위트 | `python3 tests.py` | ✅ 모든 테스트 통과 (162개 `check` assertion) |
+| 순수함수 회귀 스위트 | `python3 tests.py` | ✅ 모든 테스트 통과 (167개 `check` assertion) |
 | 구문 컴파일 | `python3 -m py_compile dia.py tests.py` | OK |
 | 워크플로우 YAML 파싱 | `yaml.safe_load(cron.yml/init.yml)` | OK (둘 다 `concurrency.group: dia-collect` 일치, init.yml=`workflow_dispatch` 전용+`since` 입력) |
 | argv 배선 fail-fast | `python3 dia.py --init --since bad` | `❌ 실행 인자 오류: --since 값 'bad'…` · exit 1 |
@@ -22,6 +22,7 @@
 - `parse_spec` — **빈칸/해석불가/0이하 → None(미설정)**. 자동등록된 빈 스펙 행이 추측 45로 잘못된 사용량을 안 남기고, 사용량 경로가 `spec is None`이면 원시값만(이연) [release RL-1].
 - `raw_header_matches` — RawData 헤더가 24열 `COLUMNS`와 정확히 일치할 때만 True. 구 21열/불일치면 실행 시 `fail()`로 **차단** [release RL-2].
 - `run_incomplete` — 연결오류/헤더/본문 스킵이 있으면 True → init은 '중단'+exit 1 [release RL-3].
+- `unrecordable` — 본문 없음/MB 없음이면 True → 그 스킵도 `body_errors`로 집계돼 init이 '완료'로 오인하지 않음 [release RL-3'].
 - 기존 파싱·계산·dedup·스키마 회귀 전부 유지.
 
 ## 수동 스모크(`/verify`) — 병합 전 운영자 게이트 (WAIVED, 옵션 b)

@@ -27,3 +27,10 @@ RL-1 accept — Blank auto-created specs become fabricated 45-unit usage (parse_
 RL-2 accept — Live 21→24-column migration unverified/unguarded (raw_header_matches로 헤더 불일치 시 fail() 실행 거부; README 24열·마이그레이션·자동등록 반영; 순수 테스트). fix: abce40a
 RL-3 accept — Skipped message failures still produce "완료" (body_errors + run_incomplete; init 불완전→'중단'+exit1, cron 현행 자기치유; 순수 테스트). fix: abce40a
 WAIVED by user: 라이브 I/O 스모크(next_step #4)는 병합 전 운영자 게이트로 이연(옵션 b). 이 환경에 IMAP/Sheets/Telegram 자격증명 없어 결정적 실행 불가 — 헤더 가드가 마이그레이션을 코드로 강제하고, 운영자가 24열 마이그레이션 후 init.yml 수동 실행을 스모크로 삼는다(verification.md 체크리스트). 사용자 승인 2026-07-15.
+
+### release r2
+
+RL-1 resolved — Blank spec fabricated usage (r2가 parse_spec None·spec-None 이연 반영 확인)
+RL-2 resolved — Unguarded 21→24 migration (r2가 raw_header_matches 가드 반영 확인)
+RL-3' accept — Missing-MB messages bypass incomplete counter (unrecordable(body,mb) 순수함수로 스킵 집계→body_errors, init 완료 오인 방지; 중단 통지 문구 일반화; 순수 회귀). fix: 5261944
+WAIVED by user: 라운드 3 재리뷰 생략(옵션 1). RL-3' 수정이 작고, 스킵 조건(unrecordable)·불완전 판정(run_incomplete)이 순수함수로 결정적으로 증명됨 — 남은 한 줄 배선은 라이브 스모크가 덮음. 사용자 승인 2026-07-15. release 게이트 통과.

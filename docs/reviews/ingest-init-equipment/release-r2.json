@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "release",
+  "verdict": "needs-attention",
+  "summary": "No-ship: RL-3 remains partially unresolved. A common body-validation skip still reports init as successfully completed.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": null,
+  "reviewedFileCount": 25,
+  "target": "branch diff against main",
+  "reviewedSha": "e8d3c21b9004c65ac7fe4574e898dc6390c8c47d",
+  "reviewedTree": "b5e88a68273dd63dbc9d7e7e6d4003981e2466a6",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 1,
+  "planFindingCount": 0,
+  "triage": "review-gate SKILL.md rules govern: render EVERY finding as a full table row, the human decides each row (accept/reject/defer/question — free text), echo back before applying, max 2 rounds, append decisions.md and COMMIT it with this artifact.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "RL-3: Missing-MB messages bypass the incomplete-run counter",
+      "body": "When a heartbeat body is empty or lacks MB, the loop skips it via `continue` without incrementing `body_errors`. Consequently `run_incomplete(...)` remains false when this is the only skipped message, so init sends “백필 완료” and exits successfully despite omitting mail. The new tests only exercise `run_incomplete` with a manually supplied counter and therefore do not cover this wiring gap.",
+      "file": "dia.py",
+      "line_start": 725,
+      "line_end": 727,
+      "confidence": 0.99,
+      "recommendation": "Increment `body_errors` before this `continue` (or centralize every candidate-skip outcome through one counter), then add a regression covering the missing/empty-body path through the surrounding processing logic and asserting init produces a stopped/incomplete result.",
+      "isPlanFinding": false
+    }
+  ],
+  "next_steps": [
+    "Fix the explicit missing-MB skip path so it contributes to init incompleteness.",
+    "Add a regression that proves the counter is wired to this path, then rerun `python3 tests.py`."
+  ]
+}
