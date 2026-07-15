@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "structure",
+  "verdict": "approve",
+  "summary": "S-1 is resolved. Partial init fetch failures now pass partial=True, produce a '백필 중단' notice with rerun guidance, and then exit unsuccessfully. The regression test prevents partial notices from containing '백필 완료'. Tests and diff checks pass; no new critical issue was introduced by the fix.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": null,
+  "reviewedFileCount": 20,
+  "target": "branch diff against main",
+  "reviewedSha": "d6e91a9449cd0378e0d458c35e74759cee31dc75",
+  "reviewedTree": "47e93edf89d2f18ef3448237f2184e677fe40247",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 0,
+  "planFindingCount": 0,
+  "triage": "Clean verdict: note it in your report and COMMIT this artifact with the next bookkeeping commit.",
+  "findings": [],
+  "next_steps": []
+}

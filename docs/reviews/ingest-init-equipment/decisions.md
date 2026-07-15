@@ -16,3 +16,7 @@ WAIVED by user: 라운드 3 재리뷰 생략. R-3'은 MEDIUM(plan 문서) 수준
 ### structure r1
 
 S-1 accept — Partial init failures emit a success notice before failing (build_run_notice에 partial 파라미터 추가; init+부분실패→'백필 중단'(재실행 안내), '완료' 아님; process_emails가 partial=fetch_error 전달; 순수 회귀 고정). fix: a6a2d93
+
+### structure r2
+
+APPROVE (0 findings) — S-1 해소 확인(init 부분실패→'백필 중단' 통지, 회귀 고정). 수정이 새 결함 없음. structure 게이트 통과.

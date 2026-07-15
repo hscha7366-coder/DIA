@@ -14,3 +14,4 @@ stage 4 (build) #01: done — init 모드 골격 구현·커밋(0304c44). TDD: p
 structure gate r1: 백그라운드 실행(task bvl0ju6sj, --scope branch).
 structure gate r1: FAILED (review-incomplete) — Codex 인증 토큰 만료("refresh token was already used"). 코드 문제 아님. 재인증 후 재실행 필요. 실패 아티팩트 삭제, 트리 클린 유지(HEAD 0304c44). 게이트 미완 = #02로 진행 금지.
 structure gate r1: needs-attention (HIGH 1 = S-1 부분실패 완료 통지). accept, 수정 커밋 a6a2d93(build_run_notice partial). r2 재검증 예정.
+structure gate r2: APPROVE (0 findings) — S-1 해소 확인. walking skeleton 골격 통과. #02·#03 언블록(서로 독립).
