@@ -9,3 +9,7 @@ credentials.json
 # Python
 __pycache__/
 *.pyc
+
+# IDE
+.idea/
+.vscode/
