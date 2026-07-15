@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "plan",
+  "verdict": "needs-attention",
+  "summary": "Do not slice yet. R-1 and R-2 are resolved, but R-3 remains: the proposed verification matrix is not reproducible enough to verify the critical orchestration.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": true,
+  "reviewedFileCount": 7,
+  "target": "working tree diff",
+  "reviewedSha": "059427b7d3e095b3667ba5c3c53a6c30678f8bf9",
+  "reviewedTree": "ddad2b89ae69dae275c62e68b45d304d0442ce30",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 1,
+  "planFindingCount": 1,
+  "triage": "review-gate SKILL.md rules govern: render EVERY finding as a full table row, the human decides each row (accept/reject/defer/question — free text), echo back before applying, max 2 rounds, append decisions.md and COMMIT it with this artifact.",
+  "findings": [
+    {
+      "severity": "medium",
+      "title": "Critical mode wiring still has no reproducible acceptance procedure",
+      "body": "The matrix lists production-style invocations and expected outcomes, but does not define fixtures, dependency seams, observation commands, or a failure-injection mechanism. In particular, an engineer cannot deterministically prove the emitted IMAP search/cutoff, suppressed notifications, equipment append, or the required append-only partial failure using the stated commands. These checks therefore depend on live IMAP, Sheets, and Telegram state and can pass or fail for unrelated reasons, leaving the original R-3 wiring risk unresolved.",
+      "file": "docs/reviews/ingest-init-equipment/prd.md",
+      "line_start": 141,
+      "line_end": 150,
+      "confidence": 0.97,
+      "recommendation": "For every matrix case, specify a repeatable harness or fixtures, the exact command, controlled dependency responses, and concrete assertions. Include a deterministic seam that makes only the equipment append fail and verifies recovery on the next invocation; alternatively add focused integration tests around process orchestration.",
+      "isPlanFinding": true
+    }
+  ],
+  "next_steps": [
+    "Replace the descriptive R-3 matrix with deterministic commands, fixtures, observation points, and failure injection.",
+    "Re-run the plan gate only for R-3 after that procedure is documented."
+  ]
+}

@@ -21,16 +21,18 @@ KST = datetime.timezone(datetime.timedelta(hours=9))
 BASE_TEMP = 15        # 온도 보정 기준온도(도)
 TEMP_COEF = 0.03      # 온도 보정계수(도당 3%)
 PF_DIVISOR = 250      # PF 환산 상수
-DEFAULT_SPEC = 45.0   # 장비스펙 셀이 비어 있거나 해석 불가일 때 기본값
-WINDOW_HOURS = 48     # 수집 창(시간). 하루 실행이 실패해도 다음 날 자동으로 메꿔지도록 이틀치.
+WINDOW_HOURS = int(os.environ.get('WINDOW_HOURS') or 48)  # 수집 창(시간). 기본 이틀치. 재수집 땐 env로 넓힘.
+RAW_SHEET_TAB = 'RawData'   # 수집 데이터 탭 이름 (시트 탭명과 반드시 일치)
 
 # 통합RawData 열 순서. 시트의 열 구조와 이 목록은 항상 함께 바뀌어야 한다.
 COLUMNS = [
     '날짜', '요일', '거래처명', '시리얼번호',
-    'EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT', 'CO', 'CD', 'INT', 'WT',
-    '가동시간', '실사용량', 'PF환산', '이론사용량', 'MessageID',
+    'EVB', 'RO', 'HPP', 'PF', 'MB', 'MCDP', 'FF', 'UV', 'TOT',
+    'CO', 'CD', 'CD2', 'INT', 'WT',
+    '가동시간', '실사용량', 'PF환산', '이론사용량', 'MessageID', '펌웨어',
 ]
 COL_SERIAL = COLUMNS.index('시리얼번호')
+COL_NAME = COLUMNS.index('거래처명')
 COL_MB = COLUMNS.index('MB')
 COL_MSGID = COLUMNS.index('MessageID')
 
@@ -40,11 +42,17 @@ COL_MSGID = COLUMNS.index('MessageID')
 #   - 수질/온도(CO/CD/INT/WT): '26,5', '0,09' 처럼 소수(콤마=소수점).
 # 숫자부는 최소 한 자리 숫자를 요구한다(빈 매치 금지).
 TIME_FIELDS = ('EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT')  # 시:분 카운터
-NUM_FIELDS = ('CO', 'CD', 'INT', 'WT')                             # 소수값
+NUM_FIELDS = ('CO', 'CD', 'CD2', 'INT', 'WT')                      # 소수값 (CD2=2차 처리수 전도도)
 HM = r'(\d+:\d+|\d+(?:[.,]\d+)*|[.,]\d+)'   # 시:분 또는 소수
 NUM = r'(\d+(?:[.,]\d+)*|[.,]\d+)'          # 소수만
 FIELDS = {name: rf'\b{name}\b\s*[:=]?\s*{HM}' for name in TIME_FIELDS}
 FIELDS.update({name: rf'\b{name}\b\s*[:=]?\s*{NUM}' for name in NUM_FIELDS})
+
+# 아래 두 값은 수치 환산 없이 원문 그대로 남긴다.
+#   MCDP: '00090685' 카운터 — 앞자리 0을 보존하려 문자열로 저장.
+#   펌웨어: 'DIA22 V.1.3 08/05/25 (03be6d3d)' 버전 줄 전체.
+MCDP_PATTERN = r'\bMCDP\b\s*[:=]?\s*(\d+)'
+FW_PATTERN = r'(DIA\d+\s+V\.[\d.]+\s+\d{1,2}/\d{1,2}/\d{2,4}\s+\([0-9A-Fa-f]+\))'
 
 # =========================================================
 #  텔레그램 알림 설정
@@ -168,7 +176,7 @@ def send_test_message():
         "📊 <b>DIA 일일 수집</b> (테스트)",
         "수집 8건 · 이상 1건 · 오프라인 0건",
         "\n⚠️ <b>이상 감지</b>",
-        "• [Leaders_healthcare] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
+        "• [리더스검진센터] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
         "\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>",
         "• [예시거래처] TEST-0000",
         "\n<i>dia.py --test-telegram 테스트 메시지입니다.</i>",
@@ -202,8 +210,34 @@ def extract_value(pattern, body):
 
 
 def parse_fields(body):
-    """본문에서 12개 필드를 한 번에 추출."""
+    """본문에서 수치 필드를 한 번에 추출."""
     return {name: extract_value(pattern, body) for name, pattern in FIELDS.items()}
+
+
+def extract_raw(pattern, body):
+    """본문에서 매치 그룹을 원문 문자열 그대로 반환(환산·형변환 없음). 못 찾으면 None."""
+    m = re.search(pattern, body, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def parse_name_from_body(body, serial):
+    """본문 첫 머리글에서 거래처명(영문)을 뽑는다. 못 찾으면 None.
+
+    머리글은 두 형태가 있다: 'NAME | 날짜 - n' 또는 'NAME_SERIAL | 날짜 - n'.
+    파이프(|) 앞을 이름으로 보고, 끝에 '_시리얼'이 붙어 있으면 떼어낸다.
+    거래처명은 메일이 스스로 담은 값만 쓴다(장비설정 조회 없음).
+    """
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if '|' not in line:            # 첫 머리글이 파이프 형식이 아니면 이름 없음
+            return None
+        name = line.split('|', 1)[0].strip()
+        if serial and name.endswith('_' + serial):
+            name = name[: -(len(serial) + 1)].strip()
+        return name or None
+    return None
 
 
 def parse_serial(subject):
@@ -290,15 +324,45 @@ def compute_usage(curr_mb, last_mb, curr_wt, spec):
 
 
 def parse_spec(cell, serial):
-    """장비설정 시트의 장비스펙 셀 해석. 오타가 전체 실행을 죽이지 않게 기본값으로 대체."""
+    """장비설정의 장비스펙 셀 해석. 유효한 양수면 float, 비었거나 해석 불가·0이하면 None(미설정).
+
+    미설정(None)이면 사용량을 계산하지 않고 원시값만 기록한다. 자동 등록된 빈 스펙 행이 추측값으로
+    잘못된 사용량을 남기지 않도록, 담당자가 실제 스펙을 채운 다음 실행부터 계산이 시작된다.
+    """
     s = re.sub(r'[^0-9.]', '', str(cell).replace(',', '.'))
     if not s:
-        return DEFAULT_SPEC
+        return None
     try:
-        return float(s)
+        val = float(s)
     except ValueError:
-        print(f"⚠️ 시리얼 {serial}의 장비스펙 값 {cell!r}을 해석하지 못해 기본값 {DEFAULT_SPEC}을 사용합니다.")
-        return DEFAULT_SPEC
+        print(f"⚠️ 시리얼 {serial}의 장비스펙 값 {cell!r}을 해석하지 못했습니다 — 스펙을 채운 다음 실행부터 사용량이 계산됩니다.")
+        return None
+    return val if val > 0 else None
+
+
+# 장비설정 탭의 거래처명 컬럼. 한글 컬럼을 우선 쓰고, 비었으면 영문으로 폴백.
+NAME_COL_KR = '거래처명 (한글)'
+NAME_COL_EN = '거래처명'
+
+
+def pick_name(record):
+    """장비설정 한 행에서 거래처명을 고른다: 한글 우선 → 영문 → '미등록'."""
+    return (str(record.get(NAME_COL_KR, '')).strip()
+            or str(record.get(NAME_COL_EN, '')).strip()
+            or '미등록')
+
+
+def build_spec_map(records):
+    """장비설정 레코드로 시리얼 → {spec, name} 사전을 만든다.
+
+    같은 시리얼번호가 여러 행에 있으면 '첫 행'만 쓰고 뒤 행은 무시한다.
+    """
+    spec_map = {}
+    for d in records:
+        sn = str(d.get('시리얼번호', '')).strip()
+        if sn and sn not in spec_map:  # 첫 행 우선
+            spec_map[sn] = {'spec': parse_spec(d.get('장비스펙', ''), sn), 'name': pick_name(d)}
+    return spec_map
 
 
 def decode_subject(raw_subject):
@@ -321,6 +385,146 @@ def parse_mail_dt(raw_date):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return dt.astimezone(KST)
+
+
+def parse_cli(argv):
+    """실행 인자에서 (mode, since)를 뽑는다. 무효 since 형식은 ValueError로 즉시 실패.
+
+    mode : '--init'이 있으면 'init', 없으면 'cron'.
+    since: '--since YYYY-MM-DD'의 날짜(datetime.date). 없으면 None.
+    타이핑 실수(무효 날짜)가 조용히 메일함 전체 스캔으로 번지지 않게 fail-fast 한다.
+    """
+    mode = 'init' if '--init' in argv else 'cron'
+    since = None
+    if '--since' in argv:
+        i = argv.index('--since')
+        if i + 1 >= len(argv):
+            raise ValueError("--since 뒤에 날짜(YYYY-MM-DD)가 필요합니다.")
+        raw = argv[i + 1]
+        try:
+            since = datetime.date.fromisoformat(raw)
+        except ValueError:
+            raise ValueError(f"--since 값 {raw!r}이(가) YYYY-MM-DD 형식이 아닙니다.")
+    return mode, since
+
+
+def resolve_window(mode, since, now):
+    """수집 창을 결정해 (IMAP 검색 기준, per-mail cutoff)를 돌려준다.
+
+    - cron       : 최근 WINDOW_HOURS 창. cutoff = now − WINDOW_HOURS, 검색은 (cutoff−1일) SINCE.
+    - init+since : 그 날 00:00(KST)부터. 검색은 (since−1일) SINCE.
+    - init 전체  : cutoff 없음(모든 메일 통과), 검색은 ALL.
+    IMAP SINCE는 날짜 단위라 하루 여유를 두고, 정밀 컷은 호출부의 cutoff 비교가 담당한다.
+    cutoff가 None이면 호출부는 시각 필터를 걸지 않는다.
+    """
+    if mode == 'init' and since is None:
+        return 'ALL', None
+    if mode == 'init':
+        cutoff = datetime.datetime.combine(since, datetime.time.min, tzinfo=KST)
+        search_date = (since - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
+        return f'(SINCE {search_date})', cutoff
+    cutoff = now - datetime.timedelta(hours=WINDOW_HOURS)
+    search_date = (cutoff - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
+    return f'(SINCE {search_date})', cutoff
+
+
+def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, offline_skip=None,
+                     window_desc=None, partial=False):
+    """실행 종료 텔레그램 텍스트를 만든다.
+
+    - init: 간단한 백필 완료 통지만(이상·오프라인 라인 없음 — 대량 백필의 4096자 폭주 방지).
+    - cron: 기존 일일 요약(수집/이상/오프라인 + 상세 라인). '수집 N건'은 사실이라 partial과 무관.
+    partial=True(중간 연결 오류 등 부분 실패)면 init은 '완료' 대신 '중단' 통지를 낸다 —
+    미완성 백필이 완료로 오인되어 운영자가 재실행을 놓치지 않게.
+    alert_lines/offline_lines는 이미 HTML 이스케이프된 문자열 목록으로 받는다.
+    """
+    if mode == 'init':
+        rng = f" (범위: {window_desc})" if window_desc else ""
+        if partial:
+            return "\n".join([
+                f"⚠️ <b>DIA init 백필 중단</b> ({now.strftime('%Y-%m-%d')})",
+                f"{count}건 적재 · 일부 메일을 기록하지 못함 — 로그 확인, 일시적 원인이면 재실행 시 채워집니다{rng}",
+            ])
+        return "\n".join([
+            f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
+            f"신규 적재 {count}건{rng}",
+        ])
+    alert_lines = alert_lines or []
+    offline_lines = offline_lines or []
+    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
+    lines = [
+        f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
+        f"수집 {count}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
+    ]
+    if alert_lines:
+        lines.append("\n⚠️ <b>이상 감지</b>")
+        lines.extend(alert_lines)
+    if offline_lines:
+        lines.append("\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>")
+        lines.extend(offline_lines)
+    return "\n".join(lines)
+
+
+def equipment_rows_to_add(existing_serials, this_run_serials, spec_map_keys, name_map, header):
+    """장비설정에 없는(=RawData에는 있는) 시리얼의 새 행 목록을 만든다. (reconciliation)
+
+    existing_serials: 기존 RawData 행의 시리얼(직전 실행까지 적재분).
+    this_run_serials: 이번 실행이 처리한 시리얼.
+    spec_map_keys   : 이미 장비설정에 있는 시리얼(집합).
+    name_map        : 시리얼 → 거래처명(영문). 없거나 '미등록'이면 빈칸으로 정규화.
+    header          : 장비설정 헤더 행(열 이름 목록). 이 순서에 맞춰 행을 만든다.
+
+    두 원천을 합쳐 spec_map에 없는 것을 도출한다. existing_serials 쪽만으로도 행이 나오므로,
+    직전 실행의 장비설정 추가가 실패했어도 다음 실행이 기존 RawData에서 복구한다(자가복구·멱등).
+    채우는 열은 시리얼번호 + 거래처명(영문)뿐이고, 장비스펙·거래처명(한글)은 담당자가 채우도록 빈칸으로 둔다.
+    """
+    registered = set(spec_map_keys)
+    rows = []
+    seen = set()
+    for raw in list(existing_serials) + list(this_run_serials):
+        serial = str(raw).strip()
+        if not serial or serial == 'UNKNOWN' or serial in registered or serial in seen:
+            continue
+        seen.add(serial)
+        name = str(name_map.get(serial) or '').strip()
+        if name == '미등록':
+            name = ''
+        row = []
+        for col in header:
+            if col == '시리얼번호':
+                row.append(serial)
+            elif col == NAME_COL_EN:  # '거래처명'(영문). '거래처명 (한글)'과 정확히 구분된다.
+                row.append(name)
+            else:
+                row.append('')  # 장비스펙·거래처명(한글) 등은 담당자가 직접 입력
+        rows.append(row)
+    return rows
+
+
+def raw_header_matches(header):
+    """RawData 시트 첫 행(헤더)이 코드의 COLUMNS와 정확히 일치하는지.
+
+    스키마가 어긋난 시트(예: 구 21열)에 24열 행을 append 하면 열이 밀려 데이터가 오염되므로,
+    실행 전에 이 검사로 막고 마이그레이션을 요구한다.
+    """
+    return [str(c).strip() for c in header] == COLUMNS
+
+
+def run_incomplete(fetch_error, header_errors, body_errors):
+    """이번 실행이 불완전한가 — 연결 오류이거나 헤더/본문 처리 중 스킵된 메일이 있으면 True.
+
+    init 백필은 불완전하면 '완료'가 아니라 '중단'을 알리고 실패로 종료해 운영자 재실행을 유도한다.
+    """
+    return fetch_error is not None or bool(header_errors) or bool(body_errors)
+
+
+def unrecordable(body, mb):
+    """이 메일을 기록할 수 없는가 — 본문이 비었거나 MB 값이 없으면 True.
+
+    MB를 못 찾은 메일을 0.0으로 기록하면 다음 사용량 계산까지 오염되므로 기록하지 않고 건너뛴다.
+    이런 스킵도 init에서는 '불완전'으로 세어(run_incomplete), 백필이 완료로 오인되지 않게 한다.
+    """
+    return not str(body).strip() or mb is None
 
 
 # ─── 환경/인증 ───
@@ -407,31 +611,35 @@ def record_last_run(doc, now):
 
 
 # ─── 메인 프로세스 ───
-def process_emails():
+def process_emails(mode='cron', since=None):
+    # mode: 'cron'(일상 수집) 또는 'init'(백필). since: init의 시작일(date) 또는 None(전체).
     # --- 시트 연결 및 장비스펙 로드 ---
     gc = get_gspread_client()
     doc = open_doc(gc)
     try:
         spec_sheet = doc.worksheet('장비설정')
-        raw_sheet = doc.worksheet('통합RawData')
+        raw_sheet = doc.worksheet(RAW_SHEET_TAB)
     except gspread.exceptions.WorksheetNotFound as e:
-        fail(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '통합RawData'인지 확인하세요.")
+        fail(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '{RAW_SHEET_TAB}'인지 확인하세요.")
 
-    spec_map = {}
-    for d in spec_sheet.get_all_records():
-        sn = str(d.get('시리얼번호', '')).strip()
-        if sn:
-            spec_map[sn] = {'spec': parse_spec(d.get('장비스펙', ''), sn), 'name': d.get('거래처명', '미등록')}
+    spec_map = build_spec_map(spec_sheet.get_all_records())
 
     existing_rows = raw_sheet.get_all_values()
     if not any(existing_rows):  # gspread는 빈 시트에서 [[]]를 돌려주므로 not existing_rows로는 못 잡는다
         raw_sheet.append_row(COLUMNS, value_input_option='RAW')
+    elif not raw_header_matches(existing_rows[0]):
+        # 헤더가 코드의 열 정의와 다른 시트에 append 하면 열이 밀려 데이터가 오염된다 — 마이그레이션을 요구하고 멈춘다.
+        fail("❌ RawData 시트 헤더가 코드의 열 정의(24열)와 다릅니다 — 마이그레이션이 필요합니다.\n"
+             "   MCDP를 MB 뒤, CD2를 CD 뒤 위치에 열을 삽입하고 펌웨어를 맨 끝에 추가해 헤더를 맞춘 뒤 다시 실행하세요.\n"
+             f"   기대 헤더: {COLUMNS}")
 
     # 기존 행에서 (1) 이미 기록한 메일의 중복 방지 키, (2) 장비별 최신 (날짜, MB),
     # (3) MessageID 없던 구버전 행의 (날짜, 시리얼) — 업그레이드 직후 이틀치 중복 방지 — 을 한 번에 수집
     seen_ids = set()
     last_mb_map = {}   # serial -> (기록 날짜, MB). 날짜는 지연 도착한 과거 메일의 가짜 리셋 방지용.
     legacy_pairs = set()
+    existing_serials = []   # 장비설정 reconciliation용: 기존 RawData에 있는 시리얼(헤더 제외)
+    name_map = {}           # 시리얼 → 거래처명(영문). 기존 RawData 이름을 담고, 이번 실행 이름이 우선 덮어쓴다.
     for row in existing_rows:
         if len(row) <= COL_MB:
             continue
@@ -442,6 +650,11 @@ def process_emails():
             seen_ids.add(msgid)
         elif row_date and serial:
             legacy_pairs.add((row_date, serial))
+        if row_date is not None and serial and serial != 'UNKNOWN':
+            existing_serials.append(serial)   # 헤더 행은 row_date=None이라 자동 제외
+            nm = str(row[COL_NAME]).strip() if len(row) > COL_NAME else ''
+            if nm and nm != '미등록':
+                name_map.setdefault(serial, nm)   # 기존 RawData 이름(recovery 케이스의 이름 출처)
         if serial and serial != 'UNKNOWN' and row_date:
             try:
                 mb = float(str(row[COL_MB]).replace(',', ''))  # 시트 표시값의 콤마는 천단위 구분
@@ -457,12 +670,15 @@ def process_emails():
     mail.select('inbox')
 
     now = datetime.datetime.now(KST)
-    cutoff_time = now - datetime.timedelta(hours=WINDOW_HOURS)
-    # IMAP SINCE는 날짜 단위 필터라 정밀 필터는 아래 mail_dt 비교가 담당. 시간대 오차 대비 하루 여유.
-    search_date = (cutoff_time - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
-    _, data = mail.search(None, f'(SINCE {search_date})')
+    # 수집 창은 모드에 따라 결정된다(cron=최근 WINDOW_HOURS / init+since=그 날부터 / init 전체=모든 메일).
+    # IMAP SINCE는 날짜 단위 필터라 정밀 필터는 아래 mail_dt 비교(cutoff)가 담당. cutoff=None이면 시각 필터 없음.
+    search_criteria, cutoff_time = resolve_window(mode, since, now)
+    _, data = mail.search(None, search_criteria)
 
-    print(f"🔎 {cutoff_time.strftime('%Y-%m-%d %H:%M')}(한국시간) 이후 heartbeat 메일 수집 중...")
+    if cutoff_time is not None:
+        print(f"🔎 {cutoff_time.strftime('%Y-%m-%d %H:%M')}(한국시간) 이후 heartbeat 메일 수집 중...")
+    else:
+        print("🔎 메일함 전체 heartbeat 수집 중 (init 전체 백필)...")
 
     # 1차: 헤더만 훑어서 대상 메일 선별 (BODY.PEEK: 다른 메일의 읽음 표시를 건드리지 않음)
     # 연결 수준 오류(abort/타임아웃)는 메일별 except가 삼키면 안 된다 — 남은 메일마다 60초씩
@@ -473,6 +689,7 @@ def process_emails():
     alert_lines = []
     run_seen_ids = set()
     header_errors = 0
+    body_errors = 0
     fetch_error = None
 
     try:
@@ -485,8 +702,8 @@ def process_emails():
                 if 'heartbeat' not in subject.lower():
                     continue
                 mail_dt = parse_mail_dt(hdr.get('Date'))
-                if mail_dt is None or mail_dt < cutoff_time:
-                    continue
+                if mail_dt is None or (cutoff_time is not None and mail_dt < cutoff_time):
+                    continue  # cutoff=None(init 전체)이면 시각 하한 없이 모든 heartbeat 통과
                 serial = parse_serial(subject)
                 if serial and mail_dt.date() == now.date():
                     seen_serials.add(serial)  # 중복 여부와 무관하게 '오늘 살아있음'은 기록
@@ -514,39 +731,44 @@ def process_emails():
                 body = get_body(msg)
                 values = parse_fields(body)
 
-                if not body.strip() or values['MB'] is None:
+                if unrecordable(body, values['MB']):
+                    body_errors += 1  # 기록 못 한 메일도 스킵으로 집계 — init이 '완료'로 오인하지 않게
                     print(f"⚠️ 본문에서 MB 값을 찾지 못해 건너뜁니다 (제목: {subject})")
                     continue  # 0.0으로 잘못 기록하면 다음 날 사용량 계산까지 오염되므로 누락이 낫다
 
                 serial = parse_serial(subject) or 'UNKNOWN'
                 curr_mb = values['MB']
                 device = spec_map.get(serial)
+                spec = device['spec'] if device else None   # None이면 미등록이거나 장비스펙 미설정
                 last = last_mb_map.get(serial)  # (날짜, MB) 또는 None
+                name = parse_name_from_body(body, serial) or '미등록'  # 거래처명: 메일 본문에서만(영문)
+                mcdp = extract_raw(MCDP_PATTERN, body)
+                firmware = extract_raw(FW_PATTERN, body)
 
-                if device is None:
-                    # 미등록/식별 실패 장비: 원시값만 기록. 장비설정에 등록하면 다음 실행부터 계산됨.
-                    print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 원시값만 기록합니다.")
-                    name = '미등록'
+                if spec is None:
+                    # 미등록이거나 장비스펙 미설정 → 사용량 계산 불가, 원시값만 기록(거래처명은 메일에서 파싱).
+                    # 자동 등록된 빈 스펙 행이 추측값(옛 45)으로 잘못된 사용량을 남기지 않게 여기서 이연한다.
+                    reason = "장비설정에 없는" if device is None else "장비스펙 미설정인"
+                    print(f"⚠️ {reason} 시리얼: {serial} (제목: {subject}) — 사용량 없이 원시값만 기록합니다.")
                     diff_hours = actual_usage = pf_conv = theory = ''
                 elif last and mail_dt.date() < last[0]:
                     # 시트에 더 최신 기록이 있는 과거 메일(지연 도착): diff가 가짜 리셋을 만들므로 원시값만.
                     print(f"⚠️ 시트에 더 최신 기록이 있는 과거 메일: {serial} ({mail_dt.strftime('%Y-%m-%d')}) — 원시값만 기록합니다.")
-                    name = device['name']
                     diff_hours = actual_usage = pf_conv = theory = ''
                 else:
-                    name = device['name']
                     diff_hours, actual_usage, theory = compute_usage(
-                        curr_mb, last[1] if last else None, values['WT'], device['spec'])
+                        curr_mb, last[1] if last else None, values['WT'], spec)
                     pf_conv = round(values['PF'] / PF_DIVISOR, 4) if values['PF'] is not None else ''
 
                 if serial != 'UNKNOWN' and curr_mb > 0 and (not last or mail_dt.date() >= last[0]):
                     last_mb_map[serial] = (mail_dt.date(), curr_mb)  # 같은 실행 안의 다음 메일도 올바른 직전값을 보게
 
-                # 임계값 알림 판정
-                metrics = {k.lower(): v for k, v in values.items()}
-                for desc, label, val in check_thresholds(metrics):
-                    alert_lines.append(
-                        f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
+                # 임계값 알림 판정 (cron 전용 — init 대량 백필은 과거 위반이 매 건 쌓여 4096자 폭주하므로 억제)
+                if mode == 'cron':
+                    metrics = {k.lower(): v for k, v in values.items()}
+                    for desc, label, val in check_thresholds(metrics):
+                        alert_lines.append(
+                            f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
 
                 def cell(v):
                     return v if v is not None else ''  # 못 찾은 값은 가짜 0 대신 빈칸으로
@@ -554,14 +776,15 @@ def process_emails():
                 all_final_data.append([
                     mail_dt.strftime('%Y-%m-%d'), mail_dt.strftime('%A'), name, serial,
                     cell(values['EVB']), cell(values['RO']), cell(values['HPP']), cell(values['PF']),
-                    curr_mb, cell(values['FF']), cell(values['UV']), cell(values['TOT']),
-                    cell(values['CO']), cell(values['CD']), cell(values['INT']), cell(values['WT']),
-                    diff_hours, actual_usage, pf_conv, theory, msg_id,
+                    curr_mb, cell(mcdp), cell(values['FF']), cell(values['UV']), cell(values['TOT']),
+                    cell(values['CO']), cell(values['CD']), cell(values['CD2']), cell(values['INT']), cell(values['WT']),
+                    diff_hours, actual_usage, pf_conv, theory, msg_id, cell(firmware),
                 ])
                 run_seen_ids.add(msg_id)
             except (imaplib.IMAP4.abort, OSError):
                 raise
             except Exception as e:
+                body_errors += 1  # 스킵된 메일 — init은 이걸 '불완전'으로 보고 완료가 아니라 중단을 알린다
                 print(f"⚠️ 메일 처리 실패, 건너뜁니다 (제목: {subject}): {e}")
     except (imaplib.IMAP4.abort, OSError) as e:
         fetch_error = e
@@ -579,34 +802,52 @@ def process_emails():
     else:
         print("📭 새로 기록할 메일이 없습니다.")
 
+    # --- 장비설정 reconciliation: RawData 전체 시리얼(기존 ∪ 이번) 중 장비설정에 없는 것을 자동 등록 ---
+    # RawData 전체에서 도출하므로, 이전 실행의 장비설정 추가가 실패했어도 다음 실행이 복구한다(자가복구·멱등).
+    # cron·init 공통. 미등록 시리얼의 RawData 사용량은 여전히 원시값만(spec_map 미갱신 → 사용량 이연).
+    for r in all_final_data:
+        s = str(r[COL_SERIAL]).strip()
+        nm = str(r[COL_NAME]).strip()
+        if s and s != 'UNKNOWN' and nm and nm != '미등록':
+            name_map[s] = nm   # 이번 실행 파싱 이름을 우선(기존 RawData 이름 위에 덮어씀)
+    run_serials = [str(r[COL_SERIAL]).strip() for r in all_final_data]
+    try:
+        spec_header = spec_sheet.row_values(1)
+        if spec_header:
+            new_equip = equipment_rows_to_add(
+                existing_serials, run_serials, set(spec_map.keys()), name_map, spec_header)
+            if new_equip:
+                spec_sheet.append_rows(new_equip, value_input_option='RAW')
+                print(f"🆕 장비설정에 신규 시리얼 {len(new_equip)}건 등록(담당자가 스펙·한글명 입력).")
+    except Exception as e:
+        # 장비설정 등록 실패는 수집을 막지 않는다. RawData에 시리얼이 남아 다음 실행이 복구한다.
+        print(f"⚠️ 장비설정 자동 등록 실패(수집에는 영향 없음, 다음 실행이 복구): {e}")
+
     # --- 오프라인 감지: 등록된 시리얼인데 오늘 heartbeat가 안 온 장비 ---
     # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로
     # 9시 30분(한국시간) 이후 실행에서만, 그리고 메일 확인이 온전했던 실행에서만 판정한다.
+    # init 백필은 과거 데이터라 '오늘' 기준 오프라인 판정이 맥락에 안 맞아 cron에서만 판정한다.
+    offline_lines = []
     offline_skip = None
-    if fetch_error is not None or header_errors:
-        offline_skip = f"판정 생략(메일 확인 실패 {header_errors}건)" if fetch_error is None else "판정 생략(연결 오류)"
-    elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
-        offline_skip = "판정 생략(9시 30분 이전 실행)"
-    if offline_skip:
-        offline = []
-        print(f"ℹ️ 오프라인 감지: {offline_skip}")
-    else:
-        offline = sorted(set(spec_map.keys()) - seen_serials)
-    offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
+    if mode == 'cron':
+        if fetch_error is not None or header_errors:
+            offline_skip = f"판정 생략(메일 확인 실패 {header_errors}건)" if fetch_error is None else "판정 생략(연결 오류)"
+        elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
+            offline_skip = "판정 생략(9시 30분 이전 실행)"
+        if offline_skip:
+            offline = []
+            print(f"ℹ️ 오프라인 감지: {offline_skip}")
+        else:
+            offline = sorted(set(spec_map.keys()) - seen_serials)
+        offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
-    # --- 텔레그램 일일 요약 전송 ---
-    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
-    summary = [
-        f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
-        f"수집 {len(all_final_data)}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
-    ]
-    if alert_lines:
-        summary.append("\n⚠️ <b>이상 감지</b>")
-        summary.extend(alert_lines)
-    if offline_lines:
-        summary.append("\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>")
-        summary.extend(offline_lines)
-    send_telegram("\n".join(summary))
+    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=완료 또는 불완전 시 중단 통지) ---
+    # 연결 오류든 헤더/본문 스킵이든 일부 메일을 놓쳤으면 init이 '백필 완료'로 오인되지 않게 '중단'을 보낸다.
+    incomplete = run_incomplete(fetch_error, header_errors, body_errors)
+    window_desc = ('전체' if since is None else f'{since}~') if mode == 'init' else None
+    send_telegram(build_run_notice(
+        mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc,
+        partial=incomplete))
 
     record_last_run(doc, now)
 
@@ -614,6 +855,11 @@ def process_emails():
         # 수집분은 기록했지만 일부 메일을 처리하지 못했다 — 실패로 표시해 알림 경로를 태운다.
         # 놓친 메일은 다음 실행의 48시간 창이 자동으로 메꾼다.
         print(f"❌ 연결 오류로 일부 메일을 처리하지 못했습니다: {fetch_error}")
+        sys.exit(1)
+    if mode == 'init' and incomplete:
+        # init 백필은 '완료'를 주장하면 안 된다 — 스킵된 메일이 있으면 실패로 표시해 재실행을 유도한다.
+        # (성공분은 이미 append 됐고, 재실행은 dedup으로 중복 없이 나머지를 채운다.)
+        print(f"❌ init 백필 중 {header_errors + body_errors}건을 건너뛰어 불완전합니다 — 원인 확인 후 재실행하세요.")
         sys.exit(1)
 
 
@@ -626,9 +872,14 @@ if __name__ == '__main__':
     if '--test-telegram' in sys.argv:
         sys.exit(0 if send_test_message() else 1)
 
+    try:
+        run_mode, run_since = parse_cli(sys.argv[1:])
+    except ValueError as e:
+        fail(f"❌ 실행 인자 오류: {e}")
+
     require_env('NAVER_ID', 'NAVER_PW', 'SHEET_ID')
     try:
-        process_emails()
+        process_emails(run_mode, run_since)
     except SystemExit:
         raise
     except Exception as e:

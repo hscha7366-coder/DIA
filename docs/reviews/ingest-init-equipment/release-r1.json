@@ -1,0 +1,60 @@
+{
+  "ok": true,
+  "status": "ok",
+  "kind": "release",
+  "verdict": "needs-attention",
+  "summary": "Do not ship: the branch can write fabricated usage, corrupt an unmigrated live sheet, and report incomplete backfills as successful.",
+  "planFile": "docs/reviews/ingest-init-equipment/prd.md",
+  "planInDiff": null,
+  "reviewedFileCount": 24,
+  "target": "branch diff against main",
+  "reviewedSha": "a4843bc1e3634c3cc80c901a30ff64bad885d09d",
+  "reviewedTree": "94672316b7272b37ecf42ae9a2acbc38702f4f8c",
+  "headMovedDuringReview": false,
+  "codexStatus": 0,
+  "parseError": null,
+  "findingCount": 3,
+  "planFindingCount": 0,
+  "triage": "review-gate SKILL.md rules govern: render EVERY finding as a full table row, the human decides each row (accept/reject/defer/question — free text), echo back before applying, max 2 rounds, append decisions.md and COMMIT it with this artifact.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Blank auto-created specs become fabricated 45-unit usage",
+      "body": "Auto-registration deliberately leaves `장비스펙` blank, but `build_spec_map` immediately treats that row as configured and `parse_spec` converts the blank to `DEFAULT_SPEC=45`. On the next run, the device enters the usage-calculation path even if the operator never supplied a spec, silently persisting incorrect actual/theoretical usage. This directly contradicts the PRD requirement that calculations begin only after the operator fills the spec; the tests currently lock in blank-to-45 behavior without testing this end-to-end seam.",
+      "file": "dia.py",
+      "line_start": 351,
+      "line_end": 360,
+      "confidence": 0.99,
+      "recommendation": "Represent blank/invalid specs as unconfigured and keep writing raw-only rows until a valid operator-supplied spec exists. Add a regression covering auto-created blank row → next run remains raw-only → populated spec enables calculation.",
+      "isPlanFinding": false
+    },
+    {
+      "severity": "high",
+      "title": "The live 21→24-column migration is unverified and unguarded",
+      "body": "The code adds headers only for an empty sheet; an existing live sheet is never checked before 24-value rows are appended. Verification explicitly says the live sheet still requires a manual 21→24-column migration and that the live smoke was not run. If cron runs before that migration, values after MB/CD shift under old labels and MessageID is written/read at incompatible positions, risking corrupted usage data and failed dedup. README also still documents the old 21-column layout and tells operators not to insert or move columns.",
+      "file": "dia.py",
+      "line_start": 597,
+      "line_end": 600,
+      "confidence": 0.98,
+      "recommendation": "Block execution unless the existing header exactly matches `COLUMNS`, with an actionable migration error. Complete and record the live migration/smoke before merge, and update README to the 24-column layout and migration procedure.",
+      "isPlanFinding": false
+    },
+    {
+      "severity": "medium",
+      "title": "Skipped message failures still produce “backfill complete”",
+      "body": "A non-connection exception while fetching/parsing/building a message row is only printed and swallowed. No body-error counter is recorded, while the final init notice is marked partial only when `fetch_error` is set. A malformed fetch response or parser defect can therefore omit heartbeat messages, exit 0, and tell the operator the backfill completed. Header errors have the same success-status problem. The committed pure-function tests cannot exercise this wiring, and the required live I/O smoke remains unexecuted.",
+      "file": "dia.py",
+      "line_start": 746,
+      "line_end": 747,
+      "confidence": 0.96,
+      "recommendation": "Track every skipped header/body processing error and make init send a partial/failure notice and exit nonzero after preserving successful rows. Add a seam-level test proving one skipped message cannot produce a completion notice.",
+      "isPlanFinding": false
+    }
+  ],
+  "next_steps": [
+    "Fix blank-spec handling and add the cross-function regression.",
+    "Add exact RawData schema validation and complete/document the 21→24 migration.",
+    "Propagate per-message failures into init status and verification evidence.",
+    "Run and commit the PRD-required live I/O smoke before release approval."
+  ]
+}

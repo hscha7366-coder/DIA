@@ -1,4 +1,4 @@
-name: Email to Google Sheets Automation
+name: DIA 일일 수집 (cron)
 
 on:
   schedule:
@@ -13,9 +13,10 @@ permissions:
   contents: read
   actions: write # 마지막 단계(자동 실행 꺼짐 방지)에 필요
 
-# 예약 실행과 수동 실행이 겹쳐도 동시에 돌지 않게 (중복 기록 방지의 이중 안전장치)
+# cron·init·수동 실행이 겹쳐도 동시에 돌지 않게 직렬화한다. init.yml과 반드시 같은 group을 써야
+# 워크플로우 경계를 넘어 read-then-append 경합(중복 기록)을 막는다. (init.yml의 group과 항상 일치시킬 것)
 concurrency:
-  group: dia-daily
+  group: dia-collect
   cancel-in-progress: false
 
 jobs:
@@ -67,7 +68,7 @@ jobs:
         if: always() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/run.yml/enable"
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/cron.yml/enable"
 
       # 어느 스텝이든 실패하면 텔레그램으로 알린다. 스크립트 내부 오류는 dia.py도 직접
       # 상세 알림을 보내므로 그 경우 2통이 갈 수 있다(이중 안전망으로 의도된 동작).
