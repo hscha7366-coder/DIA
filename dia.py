@@ -21,7 +21,6 @@ KST = datetime.timezone(datetime.timedelta(hours=9))
 BASE_TEMP = 15        # 온도 보정 기준온도(도)
 TEMP_COEF = 0.03      # 온도 보정계수(도당 3%)
 PF_DIVISOR = 250      # PF 환산 상수
-DEFAULT_SPEC = 45.0   # 장비스펙 셀이 비어 있거나 해석 불가일 때 기본값
 WINDOW_HOURS = int(os.environ.get('WINDOW_HOURS') or 48)  # 수집 창(시간). 기본 이틀치. 재수집 땐 env로 넓힘.
 RAW_SHEET_TAB = 'RawData'   # 수집 데이터 탭 이름 (시트 탭명과 반드시 일치)
 
@@ -325,15 +324,20 @@ def compute_usage(curr_mb, last_mb, curr_wt, spec):
 
 
 def parse_spec(cell, serial):
-    """장비설정 시트의 장비스펙 셀 해석. 오타가 전체 실행을 죽이지 않게 기본값으로 대체."""
+    """장비설정의 장비스펙 셀 해석. 유효한 양수면 float, 비었거나 해석 불가·0이하면 None(미설정).
+
+    미설정(None)이면 사용량을 계산하지 않고 원시값만 기록한다. 자동 등록된 빈 스펙 행이 추측값으로
+    잘못된 사용량을 남기지 않도록, 담당자가 실제 스펙을 채운 다음 실행부터 계산이 시작된다.
+    """
     s = re.sub(r'[^0-9.]', '', str(cell).replace(',', '.'))
     if not s:
-        return DEFAULT_SPEC
+        return None
     try:
-        return float(s)
+        val = float(s)
     except ValueError:
-        print(f"⚠️ 시리얼 {serial}의 장비스펙 값 {cell!r}을 해석하지 못해 기본값 {DEFAULT_SPEC}을 사용합니다.")
-        return DEFAULT_SPEC
+        print(f"⚠️ 시리얼 {serial}의 장비스펙 값 {cell!r}을 해석하지 못했습니다 — 스펙을 채운 다음 실행부터 사용량이 계산됩니다.")
+        return None
+    return val if val > 0 else None
 
 
 # 장비설정 탭의 거래처명 컬럼. 한글 컬럼을 우선 쓰고, 비었으면 영문으로 폴백.
@@ -497,6 +501,23 @@ def equipment_rows_to_add(existing_serials, this_run_serials, spec_map_keys, nam
     return rows
 
 
+def raw_header_matches(header):
+    """RawData 시트 첫 행(헤더)이 코드의 COLUMNS와 정확히 일치하는지.
+
+    스키마가 어긋난 시트(예: 구 21열)에 24열 행을 append 하면 열이 밀려 데이터가 오염되므로,
+    실행 전에 이 검사로 막고 마이그레이션을 요구한다.
+    """
+    return [str(c).strip() for c in header] == COLUMNS
+
+
+def run_incomplete(fetch_error, header_errors, body_errors):
+    """이번 실행이 불완전한가 — 연결 오류이거나 헤더/본문 처리 중 스킵된 메일이 있으면 True.
+
+    init 백필은 불완전하면 '완료'가 아니라 '중단'을 알리고 실패로 종료해 운영자 재실행을 유도한다.
+    """
+    return fetch_error is not None or bool(header_errors) or bool(body_errors)
+
+
 # ─── 환경/인증 ───
 if gspread is not None:
     class LimitedBackOffHTTPClient(gspread.BackOffHTTPClient):
@@ -597,6 +618,11 @@ def process_emails(mode='cron', since=None):
     existing_rows = raw_sheet.get_all_values()
     if not any(existing_rows):  # gspread는 빈 시트에서 [[]]를 돌려주므로 not existing_rows로는 못 잡는다
         raw_sheet.append_row(COLUMNS, value_input_option='RAW')
+    elif not raw_header_matches(existing_rows[0]):
+        # 헤더가 코드의 열 정의와 다른 시트에 append 하면 열이 밀려 데이터가 오염된다 — 마이그레이션을 요구하고 멈춘다.
+        fail("❌ RawData 시트 헤더가 코드의 열 정의(24열)와 다릅니다 — 마이그레이션이 필요합니다.\n"
+             "   MCDP를 MB 뒤, CD2를 CD 뒤 위치에 열을 삽입하고 펌웨어를 맨 끝에 추가해 헤더를 맞춘 뒤 다시 실행하세요.\n"
+             f"   기대 헤더: {COLUMNS}")
 
     # 기존 행에서 (1) 이미 기록한 메일의 중복 방지 키, (2) 장비별 최신 (날짜, MB),
     # (3) MessageID 없던 구버전 행의 (날짜, 시리얼) — 업그레이드 직후 이틀치 중복 방지 — 을 한 번에 수집
@@ -654,6 +680,7 @@ def process_emails(mode='cron', since=None):
     alert_lines = []
     run_seen_ids = set()
     header_errors = 0
+    body_errors = 0
     fetch_error = None
 
     try:
@@ -702,14 +729,17 @@ def process_emails(mode='cron', since=None):
                 serial = parse_serial(subject) or 'UNKNOWN'
                 curr_mb = values['MB']
                 device = spec_map.get(serial)
+                spec = device['spec'] if device else None   # None이면 미등록이거나 장비스펙 미설정
                 last = last_mb_map.get(serial)  # (날짜, MB) 또는 None
                 name = parse_name_from_body(body, serial) or '미등록'  # 거래처명: 메일 본문에서만(영문)
                 mcdp = extract_raw(MCDP_PATTERN, body)
                 firmware = extract_raw(FW_PATTERN, body)
 
-                if device is None:
-                    # 장비설정에 스펙이 없어 사용량 계산 불가 — 원시값만 기록(거래처명은 메일에서 파싱).
-                    print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 사용량 없이 원시값만 기록합니다.")
+                if spec is None:
+                    # 미등록이거나 장비스펙 미설정 → 사용량 계산 불가, 원시값만 기록(거래처명은 메일에서 파싱).
+                    # 자동 등록된 빈 스펙 행이 추측값(옛 45)으로 잘못된 사용량을 남기지 않게 여기서 이연한다.
+                    reason = "장비설정에 없는" if device is None else "장비스펙 미설정인"
+                    print(f"⚠️ {reason} 시리얼: {serial} (제목: {subject}) — 사용량 없이 원시값만 기록합니다.")
                     diff_hours = actual_usage = pf_conv = theory = ''
                 elif last and mail_dt.date() < last[0]:
                     # 시트에 더 최신 기록이 있는 과거 메일(지연 도착): diff가 가짜 리셋을 만들므로 원시값만.
@@ -717,7 +747,7 @@ def process_emails(mode='cron', since=None):
                     diff_hours = actual_usage = pf_conv = theory = ''
                 else:
                     diff_hours, actual_usage, theory = compute_usage(
-                        curr_mb, last[1] if last else None, values['WT'], device['spec'])
+                        curr_mb, last[1] if last else None, values['WT'], spec)
                     pf_conv = round(values['PF'] / PF_DIVISOR, 4) if values['PF'] is not None else ''
 
                 if serial != 'UNKNOWN' and curr_mb > 0 and (not last or mail_dt.date() >= last[0]):
@@ -744,6 +774,7 @@ def process_emails(mode='cron', since=None):
             except (imaplib.IMAP4.abort, OSError):
                 raise
             except Exception as e:
+                body_errors += 1  # 스킵된 메일 — init은 이걸 '불완전'으로 보고 완료가 아니라 중단을 알린다
                 print(f"⚠️ 메일 처리 실패, 건너뜁니다 (제목: {subject}): {e}")
     except (imaplib.IMAP4.abort, OSError) as e:
         fetch_error = e
@@ -800,12 +831,13 @@ def process_emails(mode='cron', since=None):
             offline = sorted(set(spec_map.keys()) - seen_serials)
         offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
-    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=완료 또는 부분실패 시 중단 통지) ---
-    # 부분 실패(중간 연결 오류)면 init이 '백필 완료'로 오인되지 않게 '중단' 통지를 보낸다.
+    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=완료 또는 불완전 시 중단 통지) ---
+    # 연결 오류든 헤더/본문 스킵이든 일부 메일을 놓쳤으면 init이 '백필 완료'로 오인되지 않게 '중단'을 보낸다.
+    incomplete = run_incomplete(fetch_error, header_errors, body_errors)
     window_desc = ('전체' if since is None else f'{since}~') if mode == 'init' else None
     send_telegram(build_run_notice(
         mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc,
-        partial=fetch_error is not None))
+        partial=incomplete))
 
     record_last_run(doc, now)
 
@@ -813,6 +845,11 @@ def process_emails(mode='cron', since=None):
         # 수집분은 기록했지만 일부 메일을 처리하지 못했다 — 실패로 표시해 알림 경로를 태운다.
         # 놓친 메일은 다음 실행의 48시간 창이 자동으로 메꾼다.
         print(f"❌ 연결 오류로 일부 메일을 처리하지 못했습니다: {fetch_error}")
+        sys.exit(1)
+    if mode == 'init' and incomplete:
+        # init 백필은 '완료'를 주장하면 안 된다 — 스킵된 메일이 있으면 실패로 표시해 재실행을 유도한다.
+        # (성공분은 이미 append 됐고, 재실행은 dedup으로 중복 없이 나머지를 채운다.)
+        print(f"❌ init 백필 중 {header_errors + body_errors}건을 건너뛰어 불완전합니다 — 원인 확인 후 재실행하세요.")
         sys.exit(1)
 
 

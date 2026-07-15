@@ -4,12 +4,13 @@ import datetime
 from email.message import EmailMessage
 
 from dia import (
-    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, COLUMNS, DEFAULT_SPEC, FIELDS, FW_PATTERN, KST,
+    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, COLUMNS, FIELDS, FW_PATTERN, KST,
     MCDP_PATTERN, THRESHOLDS, WINDOW_HOURS,
     check_thresholds, compute_usage, decode_subject, dedup_key, extract_raw, extract_value,
     get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
     parse_sheet_date, parse_spec, pick_name, build_spec_map,
     parse_cli, resolve_window, build_run_notice, equipment_rows_to_add,
+    raw_header_matches, run_incomplete,
 )
 
 failures = []
@@ -111,8 +112,9 @@ check("WT 없으면 보정 생략", compute_usage(10, 5, None, 45), (5, 225.0, 2
 check("정상 숫자", parse_spec("60", "S1"), 60.0)
 check("유럽식 소수점 콤마", parse_spec("45,5", "S1"), 45.5)
 check("단위 붙은 값", parse_spec("45kW", "S1"), 45.0)
-check("빈 칸은 기본값", parse_spec("", "S1"), DEFAULT_SPEC)
-check("해석 불가 오타는 기본값(크래시 금지)", parse_spec("45.0(v2.1)", "S1"), DEFAULT_SPEC)
+check("빈 칸은 None(미설정 → 사용량 이연, 추측 45로 안 찍힘)", parse_spec("", "S1"), None)
+check("해석 불가 오타도 None(미설정, 크래시 금지)", parse_spec("45.0(v2.1)", "S1"), None)
+check("0 이하 스펙은 None(미설정)", parse_spec("0", "S1"), None)
 
 # ── pick_name: 거래처명 한글 우선 → 영문 → 미등록 ──
 check("한글 컬럼 우선", pick_name({'거래처명 (한글)': '리더스검진센터', '거래처명': 'Leaders Healthcare'}), '리더스검진센터')
@@ -313,6 +315,23 @@ check("거래처명(한글) 열은 영문명과 구분되어 빈칸 유지",
       equipment_rows_to_add([], ['H8'], set(), {'H8': 'Hotel'}, EQ_HEADER)[0][3], '')
 check("시리얼 공백 제거 후 비교/출력",
       equipment_rows_to_add([], [' I9 '], set(), {'I9': 'India'}, EQ_HEADER), [['I9', '', 'India', '']])
+
+# ── raw_header_matches: RawData 헤더가 24열 COLUMNS와 정확히 일치 (마이그레이션 가드) ──
+check("헤더 정확 일치", raw_header_matches(list(COLUMNS)), True)
+check("셀 앞뒤 공백 있어도 일치", raw_header_matches([c + ' ' for c in COLUMNS]), True)
+check("구 21열 헤더는 불일치(마이그레이션 필요)",
+      raw_header_matches(['날짜', '요일', '거래처명', '시리얼번호', 'EVB', 'RO', 'HPP', 'PF', 'MB',
+                          'FF', 'UV', 'TOT', 'CO', 'CD', 'INT', 'WT', '가동시간', '실사용량', 'PF환산',
+                          '이론사용량', 'MessageID']),
+      False)
+check("빈 헤더는 불일치", raw_header_matches([]), False)
+check("열 하나만 달라도 불일치", raw_header_matches(list(COLUMNS[:-1]) + ['틀린열']), False)
+
+# ── run_incomplete: 연결오류/헤더/본문 스킵이 있으면 불완전(init은 '중단'으로 종료) ──
+check("오류 없음 → 완전(False)", run_incomplete(None, 0, 0), False)
+check("본문 스킵 1건 → 불완전(True, init 완료 아님)", run_incomplete(None, 0, 1), True)
+check("헤더 오류 → 불완전(True)", run_incomplete(None, 2, 0), True)
+check("연결 오류 → 불완전(True)", run_incomplete("conn lost", 0, 0), True)
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")
