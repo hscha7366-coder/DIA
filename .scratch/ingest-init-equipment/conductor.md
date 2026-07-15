@@ -9,3 +9,4 @@ stage 1 (align/grilling): done — 설계 6결정 확정(init 범위=전체+sinc
 stage 2 (PRD): published — spec.md 트래커 발행(Status: ready-for-agent), docs/reviews/ingest-init-equipment/prd.md 게이트용 복사(미커밋). 하우스키핑+WIP 기반작업 2커밋(3e1c79c, 059427b). plan 게이트 r1 백그라운드 실행(task b780wo2c5).
 plan gate r1: needs-attention (3 findings) — R-1(재시도 구멍)·R-2(동시성)·R-3(배선 검증) 전부 accept. PRD/ADR 0001·0002 반영: reconciliation(RawData union 도출), 공유 concurrency group dia-collect, parse_cli 순수함수+검증 매트릭스. decisions.md 기록. r2 재리뷰 착수(task b4z806v57).
 plan gate r2: needs-attention (R-1·R-2 resolved 확인, R-3′ MEDIUM 잔존). 옵션 B — 매트릭스를 결정적 순수함수 단언으로 재구성(복구 속성 포함), 라운드3 대신 사용자 waiver 기록. GATE PASS (waiver). prd.md/spec.md/ADR/plan-r1·r2.json/decisions.md 커밋.
+stage 3 (slice): done — 3 수직 슬라이스 발행. #01 init 모드 골격(walking skeleton, blocker 없음) → {#02 워크플로우 분리·동시성, #03 장비설정 reconciliation} (둘 다 #01 의존, 서로 독립). Status: ready-for-agent.
