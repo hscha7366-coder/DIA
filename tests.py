@@ -9,7 +9,7 @@ from dia import (
     check_thresholds, compute_usage, decode_subject, dedup_key, extract_raw, extract_value,
     get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
     parse_sheet_date, parse_spec, pick_name, build_spec_map,
-    parse_cli, resolve_window, build_run_notice,
+    parse_cli, resolve_window, build_run_notice, equipment_rows_to_add,
 )
 
 failures = []
@@ -282,6 +282,37 @@ check("init 부분실패: 재실행 안내", '재실행' in init_partial, True)
 check("init 부분실패: 적재 건수 표시", '5건' in init_partial, True)
 check("init 성공(partial=False)은 완료 통지",
       '백필 완료' in build_run_notice('init', brn_now, 5, window_desc='전체', partial=False), True)
+
+# ── equipment_rows_to_add: 장비설정 미등록 시리얼 자동 등록 행 (reconciliation) ──
+# 두 원천(existing_serials, this_run_serials)을 합쳐 spec_map에 없는 것만 행 생성.
+EQ_HEADER = ['시리얼번호', '장비스펙', '거래처명', '거래처명 (한글)']
+check("미등록만 행 생성(A1 이미 등록 제외), 시리얼+영문명 채움·스펙/한글 빈칸",
+      equipment_rows_to_add([], ['A1', 'B2'], {'A1'}, {'A1': 'AlphaHosp', 'B2': 'BetaHosp'}, EQ_HEADER),
+      [['B2', '', 'BetaHosp', '']])
+_r = equipment_rows_to_add([], ['C3', 'D4'], set(), {'C3': None, 'D4': '미등록'}, EQ_HEADER)
+check("영문명 None → 거래처명 빈칸", _r[0], ['C3', '', '', ''])
+check("영문명 '미등록' → 거래처명 빈칸(정규화)", _r[1], ['D4', '', '', ''])
+check("두 원천에 걸친 중복 시리얼은 1회만",
+      equipment_rows_to_add(['E5'], ['E5', 'E5'], set(), {'E5': 'Eco'}, EQ_HEADER), [['E5', '', 'Eco', '']])
+check("모두 등록됨 → 빈 목록", equipment_rows_to_add([], ['A1', 'B2'], {'A1', 'B2'}, {}, EQ_HEADER), [])
+check("UNKNOWN·빈 시리얼 제외", equipment_rows_to_add([], ['UNKNOWN', '', '  '], set(), {}, EQ_HEADER), [])
+check("헤더 순서가 달라도 그 순서로 정렬",
+      equipment_rows_to_add([], ['F6'], set(), {'F6': 'Foxtrot'},
+                            ['거래처명 (한글)', '거래처명', '시리얼번호', '장비스펙']),
+      [['', 'Foxtrot', 'F6', '']])
+# 복구 속성(결정적): this_run이 비어도 existing_serials(기존 RawData) 쪽 미등록 시리얼이 행이 된다.
+# → 직전 실행의 장비설정 append 실패가 다음 실행에서 복구됨을 증명. existing를 무시하는 회귀면 여기서 실패.
+check("복구: this_run 비어도 existing 쪽 미등록 시리얼이 대상",
+      equipment_rows_to_add(['G7'], [], set(), {'G7': 'Golf'}, EQ_HEADER), [['G7', '', 'Golf', '']])
+check("existing에 이미 장비설정 등록된 시리얼이면 대상 아님",
+      equipment_rows_to_add(['G7'], [], {'G7'}, {'G7': 'Golf'}, EQ_HEADER), [])
+check("두 원천 합집합(existing+this_run) 모두 대상",
+      equipment_rows_to_add(['X1'], ['Y2'], set(), {'X1': 'Ex', 'Y2': 'Why'}, EQ_HEADER),
+      [['X1', '', 'Ex', ''], ['Y2', '', 'Why', '']])
+check("거래처명(한글) 열은 영문명과 구분되어 빈칸 유지",
+      equipment_rows_to_add([], ['H8'], set(), {'H8': 'Hotel'}, EQ_HEADER)[0][3], '')
+check("시리얼 공백 제거 후 비교/출력",
+      equipment_rows_to_add([], [' I9 '], set(), {'I9': 'India'}, EQ_HEADER), [['I9', '', 'India', '']])
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")

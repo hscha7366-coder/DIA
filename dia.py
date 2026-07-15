@@ -33,6 +33,7 @@ COLUMNS = [
     '가동시간', '실사용량', 'PF환산', '이론사용량', 'MessageID', '펌웨어',
 ]
 COL_SERIAL = COLUMNS.index('시리얼번호')
+COL_NAME = COLUMNS.index('거래처명')
 COL_MB = COLUMNS.index('MB')
 COL_MSGID = COLUMNS.index('MessageID')
 
@@ -460,6 +461,42 @@ def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, off
     return "\n".join(lines)
 
 
+def equipment_rows_to_add(existing_serials, this_run_serials, spec_map_keys, name_map, header):
+    """장비설정에 없는(=RawData에는 있는) 시리얼의 새 행 목록을 만든다. (reconciliation)
+
+    existing_serials: 기존 RawData 행의 시리얼(직전 실행까지 적재분).
+    this_run_serials: 이번 실행이 처리한 시리얼.
+    spec_map_keys   : 이미 장비설정에 있는 시리얼(집합).
+    name_map        : 시리얼 → 거래처명(영문). 없거나 '미등록'이면 빈칸으로 정규화.
+    header          : 장비설정 헤더 행(열 이름 목록). 이 순서에 맞춰 행을 만든다.
+
+    두 원천을 합쳐 spec_map에 없는 것을 도출한다. existing_serials 쪽만으로도 행이 나오므로,
+    직전 실행의 장비설정 추가가 실패했어도 다음 실행이 기존 RawData에서 복구한다(자가복구·멱등).
+    채우는 열은 시리얼번호 + 거래처명(영문)뿐이고, 장비스펙·거래처명(한글)은 담당자가 채우도록 빈칸으로 둔다.
+    """
+    registered = set(spec_map_keys)
+    rows = []
+    seen = set()
+    for raw in list(existing_serials) + list(this_run_serials):
+        serial = str(raw).strip()
+        if not serial or serial == 'UNKNOWN' or serial in registered or serial in seen:
+            continue
+        seen.add(serial)
+        name = str(name_map.get(serial) or '').strip()
+        if name == '미등록':
+            name = ''
+        row = []
+        for col in header:
+            if col == '시리얼번호':
+                row.append(serial)
+            elif col == NAME_COL_EN:  # '거래처명'(영문). '거래처명 (한글)'과 정확히 구분된다.
+                row.append(name)
+            else:
+                row.append('')  # 장비스펙·거래처명(한글) 등은 담당자가 직접 입력
+        rows.append(row)
+    return rows
+
+
 # ─── 환경/인증 ───
 if gspread is not None:
     class LimitedBackOffHTTPClient(gspread.BackOffHTTPClient):
@@ -566,6 +603,8 @@ def process_emails(mode='cron', since=None):
     seen_ids = set()
     last_mb_map = {}   # serial -> (기록 날짜, MB). 날짜는 지연 도착한 과거 메일의 가짜 리셋 방지용.
     legacy_pairs = set()
+    existing_serials = []   # 장비설정 reconciliation용: 기존 RawData에 있는 시리얼(헤더 제외)
+    name_map = {}           # 시리얼 → 거래처명(영문). 기존 RawData 이름을 담고, 이번 실행 이름이 우선 덮어쓴다.
     for row in existing_rows:
         if len(row) <= COL_MB:
             continue
@@ -576,6 +615,11 @@ def process_emails(mode='cron', since=None):
             seen_ids.add(msgid)
         elif row_date and serial:
             legacy_pairs.add((row_date, serial))
+        if row_date is not None and serial and serial != 'UNKNOWN':
+            existing_serials.append(serial)   # 헤더 행은 row_date=None이라 자동 제외
+            nm = str(row[COL_NAME]).strip() if len(row) > COL_NAME else ''
+            if nm and nm != '미등록':
+                name_map.setdefault(serial, nm)   # 기존 RawData 이름(recovery 케이스의 이름 출처)
         if serial and serial != 'UNKNOWN' and row_date:
             try:
                 mb = float(str(row[COL_MB]).replace(',', ''))  # 시트 표시값의 콤마는 천단위 구분
@@ -716,6 +760,27 @@ def process_emails(mode='cron', since=None):
         print(f"🚀 총 {len(all_final_data)}건 업데이트 완료!")
     else:
         print("📭 새로 기록할 메일이 없습니다.")
+
+    # --- 장비설정 reconciliation: RawData 전체 시리얼(기존 ∪ 이번) 중 장비설정에 없는 것을 자동 등록 ---
+    # RawData 전체에서 도출하므로, 이전 실행의 장비설정 추가가 실패했어도 다음 실행이 복구한다(자가복구·멱등).
+    # cron·init 공통. 미등록 시리얼의 RawData 사용량은 여전히 원시값만(spec_map 미갱신 → 사용량 이연).
+    for r in all_final_data:
+        s = str(r[COL_SERIAL]).strip()
+        nm = str(r[COL_NAME]).strip()
+        if s and s != 'UNKNOWN' and nm and nm != '미등록':
+            name_map[s] = nm   # 이번 실행 파싱 이름을 우선(기존 RawData 이름 위에 덮어씀)
+    run_serials = [str(r[COL_SERIAL]).strip() for r in all_final_data]
+    try:
+        spec_header = spec_sheet.row_values(1)
+        if spec_header:
+            new_equip = equipment_rows_to_add(
+                existing_serials, run_serials, set(spec_map.keys()), name_map, spec_header)
+            if new_equip:
+                spec_sheet.append_rows(new_equip, value_input_option='RAW')
+                print(f"🆕 장비설정에 신규 시리얼 {len(new_equip)}건 등록(담당자가 스펙·한글명 입력).")
+    except Exception as e:
+        # 장비설정 등록 실패는 수집을 막지 않는다. RawData에 시리얼이 남아 다음 실행이 복구한다.
+        print(f"⚠️ 장비설정 자동 등록 실패(수집에는 영향 없음, 다음 실행이 복구): {e}")
 
     # --- 오프라인 감지: 등록된 시리얼인데 오늘 heartbeat가 안 온 장비 ---
     # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로

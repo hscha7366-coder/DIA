@@ -1,6 +1,6 @@
 # 03 — 장비설정 reconciliation 자동 채움
 
-Status: ready-for-agent
+Status: done
 Parent: ../spec.md · 관련: [ADR 0002](../../../docs/adr/0002-equipment-settings-auto-population.md)
 
 ## What to build
