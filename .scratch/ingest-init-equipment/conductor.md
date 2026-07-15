@@ -10,3 +10,6 @@ stage 2 (PRD): published — spec.md 트래커 발행(Status: ready-for-agent), 
 plan gate r1: needs-attention (3 findings) — R-1(재시도 구멍)·R-2(동시성)·R-3(배선 검증) 전부 accept. PRD/ADR 0001·0002 반영: reconciliation(RawData union 도출), 공유 concurrency group dia-collect, parse_cli 순수함수+검증 매트릭스. decisions.md 기록. r2 재리뷰 착수(task b4z806v57).
 plan gate r2: needs-attention (R-1·R-2 resolved 확인, R-3′ MEDIUM 잔존). 옵션 B — 매트릭스를 결정적 순수함수 단언으로 재구성(복구 속성 포함), 라운드3 대신 사용자 waiver 기록. GATE PASS (waiver). prd.md/spec.md/ADR/plan-r1·r2.json/decisions.md 커밋.
 stage 3 (slice): done — 3 수직 슬라이스 발행. #01 init 모드 골격(walking skeleton, blocker 없음) → {#02 워크플로우 분리·동시성, #03 장비설정 reconciliation} (둘 다 #01 의존, 서로 독립). Status: ready-for-agent.
+stage 4 (build) #01: done — init 모드 골격 구현·커밋(0304c44). TDD: parse_cli/resolve_window/build_run_notice 순수함수 red→green, process_emails(mode) 배선. 전체 스위트 그린. /code-review(Standards 5 smell·하드위반0 / Spec 0결함): Feature Envy만 적용, mode-switch 구조는 structure 게이트로 이연. 이슈 #01 done.
+structure gate r1: 백그라운드 실행(task bvl0ju6sj, --scope branch).
+structure gate r1: FAILED (review-incomplete) — Codex 인증 토큰 만료("refresh token was already used"). 코드 문제 아님. 재인증 후 재실행 필요. 실패 아티팩트 삭제, 트리 클린 유지(HEAD 0304c44). 게이트 미완 = #02로 진행 금지.
