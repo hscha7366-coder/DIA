@@ -4,9 +4,9 @@ import datetime
 from email.message import EmailMessage
 
 from dia import (
-    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, DEFAULT_SPEC, FIELDS, KST,
-    check_thresholds, compute_usage, decode_subject, extract_value, get_body,
-    html_to_text, parse_fields, parse_mail_dt, parse_serial, parse_spec,
+    BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, DEFAULT_SPEC, FIELDS, KST, THRESHOLDS,
+    check_thresholds, compute_usage, decode_subject, dedup_key, extract_value, get_body,
+    html_to_text, parse_fields, parse_mail_dt, parse_serial, parse_sheet_date, parse_spec,
 )
 
 failures = []
@@ -35,12 +35,36 @@ check("빈 본문은 None", extract_value(FIELDS['MB'], ""), None)
 check("규약 섞인 값(1,234.56)은 None", extract_value(FIELDS['CD'], "CD: 1,234.56"), None)
 check("값 0은 0.0으로 (None 아님)", extract_value(FIELDS['MB'], "MB: 0"), 0.0)
 
+# ── extract_value: 시:분(H:M) → 소수 시간 환산 ──
+check("H:M 환산 (210:21 → 210.35)", extract_value(FIELDS['RO'], "RO: 210:21 H:M"), 210.35)
+check("H:M 환산 (1696:18 → 1696.3)", extract_value(FIELDS['TOT'], "TOT: 1696:18 H:M"), 1696.3)
+check("H:M 환산 (4411:58 → 4411.9667)", extract_value(FIELDS['UV'], "UV: 4411:58 H:M"), 4411.9667)
+check("H:M 0:00 → 0.0", extract_value(FIELDS['MB'], "MB: 0:00 H:M"), 0.0)
+check("시간 필드도 소수 입력 허용(5.5)", extract_value(FIELDS['MB'], "MB: 5.5"), 5.5)
+check("H:M 접미사 뒤 다음 필드로 안 넘어감", extract_value(FIELDS['HPP'], "HPP: 1674:18 H:M\nPF: 0:00"), 1674.3)
+
 # ── parse_fields: 12개 필드 일괄 추출 ──
 sample = "EVB: 1.1 RO: 2 HPP: 3 PF: 4.4 MB: 5.5 FF: 6 UV: 7 TOT: 8 CO: 9 CD: 10 INT: 11 WT: 12.5"
 parsed = parse_fields(sample)
 check("12개 필드 전부 추출", sorted(k for k, v in parsed.items() if v is not None), sorted(FIELDS))
 check("MB 값", parsed['MB'], 5.5)
 check("WT 값", parsed['WT'], 12.5)
+
+# ── parse_fields: 실제 장비 메일 본문(H:M + uS/cm + 잡음 라인) ──
+real_body = (
+    "EVB: 0:00 H:M\nRO: 210:21 H:M\nHPP: 1674:18 H:M\nPF: 0:00 H:M\n    13 #\n"
+    "MB: 0:00 H:M\n    13 #\nMCDP: 00016654 #\nFF: 4412:30 H:M\nUV: 4411:58 H:M\nTOT: 1696:18 H:M\n"
+    "CO: 13 uS/cm\nCD: 0,09 uS/cm\nCD2: 0,00 uS/cm\nInT: 31 'C\nWT: 26,5 'C\n"
+    "IP: 192.168.10.100 (DHCP)\nPN: 619550\n"
+)
+rp = parse_fields(real_body)
+check("실본문 RO", rp['RO'], 210.35)
+check("실본문 HPP", rp['HPP'], 1674.3)
+check("실본문 TOT", rp['TOT'], 1696.3)
+check("실본문 CO", rp['CO'], 13.0)
+check("실본문 CD (CD2에 오매치 안 됨)", rp['CD'], 0.09)
+check("실본문 INT (InT 대소문자 무시)", rp['INT'], 31.0)
+check("실본문 WT", rp['WT'], 26.5)
 
 # ── parse_serial ──
 check("기본 형식", parse_serial("DIA-A1234-heartbeat"), "A1234")
@@ -66,9 +90,23 @@ check("빈 칸은 기본값", parse_spec("", "S1"), DEFAULT_SPEC)
 check("해석 불가 오타는 기본값(크래시 금지)", parse_spec("45.0(v2.1)", "S1"), DEFAULT_SPEC)
 
 # ── check_thresholds ──
-check("임계값 초과 감지", [h[0] for h in check_thresholds({'tot': 2500})], ['총 가동시간 2000시간 경과'])
-check("임계값 미달", check_thresholds({'tot': 1500}), [])
-check("값 없음(None)은 판정 안 함", check_thresholds({'tot': None}), [])
+# 실제 THRESHOLDS는 사용자가 자유롭게 고치는 설정값이므로, 판정 로직은 고정 목록으로 검증한다.
+# (설정을 바꿨다고 테스트가 깨져 수집이 멈추면 안 된다.)
+TEST_THRESHOLDS = [('ro', '>=', 3500, 'RO 3500h'), ('cd', '>=', 0.1, 'CD 0.1'), ('pf', '<=', 1, 'PF 1 이하')]
+check("임계값 초과 감지", [h[1] for h in check_thresholds({'ro': 3600}, TEST_THRESHOLDS)], ['RO'])
+check("임계값 미달", check_thresholds({'ro': 3000}, TEST_THRESHOLDS), [])
+check("소수 임계값 초과(0.12)", [h[1] for h in check_thresholds({'cd': 0.12}, TEST_THRESHOLDS)], ['CD'])
+check("소수 임계값 미달(0.09)", check_thresholds({'cd': 0.09}, TEST_THRESHOLDS), [])
+check("이하(<=) 조건 감지", [h[1] for h in check_thresholds({'pf': 0.5}, TEST_THRESHOLDS)], ['PF'])
+check("값 없음(None)은 판정 안 함", check_thresholds({'ro': None, 'cd': None, 'pf': None}, TEST_THRESHOLDS), [])
+
+# 실제 THRESHOLDS 설정은 값이 아니라 '형태'만 검증한다 (오타는 잡고, 기준값 변경·항목 삭제는 허용).
+for entry in THRESHOLDS:
+    ok = (isinstance(entry, tuple) and len(entry) == 4
+          and entry[0] in {k.lower() for k in FIELDS}
+          and entry[1] in ('>=', '<=')
+          and isinstance(entry[2], (int, float)))
+    check(f"THRESHOLDS 항목 형태: {entry!r}", ok, True)
 
 # ── get_body / html_to_text ──
 plain = EmailMessage()
@@ -88,6 +126,16 @@ html_part_only = EmailMessage()
 html_part_only.add_alternative("<div>MB:&nbsp;3.5</div>", subtype='html')
 check("text/plain 없는 멀티파트: HTML 폴백", extract_value(FIELDS['MB'], get_body(html_part_only)), 3.5)
 
+empty_plain = EmailMessage()
+empty_plain.set_content("")  # HTML 전용 발송기가 흔히 붙이는 '빈 plain 파트'
+empty_plain.add_alternative("<div>MB:&nbsp;3.5</div>", subtype='html')
+check("빈 plain 파트가 HTML 폴백을 막으면 안 됨", extract_value(FIELDS['MB'], get_body(empty_plain)), 3.5)
+
+with_attach = EmailMessage()
+with_attach.set_content("MB: 7.5")
+with_attach.add_attachment(b"log line", maintype='text', subtype='plain', filename='log.txt')
+check("text/plain 첨부는 본문으로 오인하지 않음", extract_value(FIELDS['MB'], get_body(with_attach)), 7.5)
+
 check("html_to_text: 태그와 엔티티 처리", extract_value(FIELDS['MB'], html_to_text("<b>MB</b>:&nbsp;4.5")), 4.5)
 
 # ── parse_mail_dt ──
@@ -101,6 +149,28 @@ check("깨진 Date 헤더", parse_mail_dt("not a date"), None)
 # ── decode_subject ──
 check("None 제목", decode_subject(None), "")
 check("일반 제목", decode_subject("DIA-A1-heartbeat"), "DIA-A1-heartbeat")
+check("RFC2047 부분 인코딩 제목", decode_subject("=?utf-8?B?7Iuc7Iqk7YWc?= DIA-A77-heartbeat"), "시스템 DIA-A77-heartbeat")
+check("RFC2047 전체 인코딩 제목(heartbeat 포함)",
+      decode_subject("=?utf-8?B?7Iuc7Iqk7YWcIERJQS1DOS1oZWFydGJlYXQ=?="), "시스템 DIA-C9-heartbeat")
+check("인코딩 제목에서 시리얼 추출",
+      parse_serial(decode_subject("=?utf-8?B?7Iuc7Iqk7YWc?= DIA-A77-heartbeat")), "A77")
+
+# ── dedup_key: Message-ID 없는 메일의 중복 방지 키 ──
+dt = datetime.datetime(2026, 7, 14, 9, 0, 0, tzinfo=KST)
+check("Message-ID가 있으면 그대로", dedup_key("<abc@dev>", "DIA-A1-heartbeat", dt), "<abc@dev>")
+check("공백뿐인 Message-ID는 합성 키", dedup_key("  ", "DIA-A1-heartbeat", dt), "<synthetic:A1:20260714090000>")
+check("None Message-ID는 합성 키", dedup_key(None, "DIA-A1-heartbeat", dt), "<synthetic:A1:20260714090000>")
+check("합성 키는 결정적(재실행에도 동일)", dedup_key(None, "DIA-A1-heartbeat", dt), dedup_key("", "DIA-A1-heartbeat", dt))
+check("시리얼 추출 실패 시 UNKNOWN 키", dedup_key(None, "no serial heartbeat", dt), "<synthetic:UNKNOWN:20260714090000>")
+
+# ── parse_sheet_date: 시트 표시 형식과 무관한 날짜 해석 ──
+check("ISO 형식", parse_sheet_date("2026-07-15"), datetime.date(2026, 7, 15))
+check("한국 로케일 표시 형식", parse_sheet_date("2026. 7. 15"), datetime.date(2026, 7, 15))
+check("슬래시 형식", parse_sheet_date("2026/07/15"), datetime.date(2026, 7, 15))
+check("헤더 행", parse_sheet_date("날짜"), None)
+check("빈 칸", parse_sheet_date(""), None)
+check("None", parse_sheet_date(None), None)
+check("무효 날짜(13월)", parse_sheet_date("2026-13-40"), None)
 
 # ── 열 스키마: 기존 시트 배치와의 호환 (바꾸면 과거 데이터 조회가 깨진다) ──
 check("시리얼 열 위치(D열)", COL_SERIAL, 3)

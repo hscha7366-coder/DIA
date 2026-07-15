@@ -8,7 +8,11 @@ import imaplib
 import datetime
 import urllib.request
 import urllib.parse
-import gspread
+import urllib.error
+try:
+    import gspread
+except ImportError:  # 로컬에서 텔레그램 점검(--test-telegram/--chat-id)만 할 땐 gspread 없이도 임포트되게
+    gspread = None
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 
@@ -31,12 +35,16 @@ COL_MB = COLUMNS.index('MB')
 COL_MSGID = COLUMNS.index('MessageID')
 
 # 본문 수치 추출 패턴. \b 단어 경계로 PRINT 속 INT, CO2 속 CO 같은 오매치를 막는다.
-# 숫자부는 소수점 콤마 표기(0,03)를 허용하되 최소 한 자리 숫자를 요구한다(빈 매치 금지).
-NUM = r'(\d+(?:[.,]\d+)*|[.,]\d+)'
-FIELDS = {
-    name: rf'\b{name}\b\s*[:=]?\s*{NUM}'
-    for name in ('EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT', 'CO', 'CD', 'INT', 'WT')
-}
+# 장비 메일은 값을 두 가지로 적는다:
+#   - 시간 카운터(EVB/RO/HPP/PF/MB/FF/UV/TOT): '210:21 H:M' 처럼 시:분. → 소수 시간(210.35)으로 환산.
+#   - 수질/온도(CO/CD/INT/WT): '26,5', '0,09' 처럼 소수(콤마=소수점).
+# 숫자부는 최소 한 자리 숫자를 요구한다(빈 매치 금지).
+TIME_FIELDS = ('EVB', 'RO', 'HPP', 'PF', 'MB', 'FF', 'UV', 'TOT')  # 시:분 카운터
+NUM_FIELDS = ('CO', 'CD', 'INT', 'WT')                             # 소수값
+HM = r'(\d+:\d+|\d+(?:[.,]\d+)*|[.,]\d+)'   # 시:분 또는 소수
+NUM = r'(\d+(?:[.,]\d+)*|[.,]\d+)'          # 소수만
+FIELDS = {name: rf'\b{name}\b\s*[:=]?\s*{HM}' for name in TIME_FIELDS}
+FIELDS.update({name: rf'\b{name}\b\s*[:=]?\s*{NUM}' for name in NUM_FIELDS})
 
 # =========================================================
 #  텔레그램 알림 설정
@@ -48,21 +56,26 @@ FIELDS = {
 #
 # 메일 본문에서 값을 못 찾은 필드는 판정하지 않습니다('값 없음'이 0으로 오탐되지 않음).
 THRESHOLDS = [
-    ('tot', '>=', 2000, '총 가동시간 2000시간 경과'),
-    # 아래는 예시입니다. 원하는 항목만 주석(#)을 풀고 기준값을 채우세요.
-    # ('wt', '>=', 40,  '온도 40도 이상'),
-    # ('co', '>=', 5,   'CO 이상치'),
-    # ('cd', '>=', 5,   'CD 이상치'),
+    # 시간 카운터(시:분 → 소수 시간). 부품 교체·점검 주기 경보.
+    ('ro',  '>=', 3500,  'RO(역삼투) 가동시간 3500h 경과'),
+    ('hpp', '>=', 3500,  'HPP(고압펌프) 가동시간 3500h 경과'),
+    ('pf',  '>=', 250,   'PF 가동시간 250h 경과'),
+    ('uv',  '>=', 17000, 'UV 램프 사용시간 17000h 경과(약 2년)'),
+    ('mb',  '>=', 160,   'MB 카운터 160h 이상'),
+    ('tot', '>=', 2000,  '총 가동시간 2000h 경과'),   # 이전에 요청한 값 — 필요 없으면 이 줄 삭제
+    # 수질(전도도, uS/cm). 높을수록 불순물↑.
+    ('co',  '>=', 30,    'CO(공급수 전도도) 30 uS/cm 이상'),
+    ('cd',  '>=', 0.1,   'CD(처리수 전도도) 0.1 uS/cm 이상 — 정수 품질 저하'),
 ]
 
 
 def send_telegram(text):
-    """텔레그램 봇으로 메시지를 보낸다. 토큰/chat_id가 없으면 조용히 건너뛴다."""
+    """텔레그램 봇으로 메시지를 보낸다. 성공하면 True. 토큰/chat_id가 없으면 조용히 건너뛴다."""
     token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
     chat_id = (os.environ.get('TG_CHAT_ID') or '').strip()
     if not token or not chat_id:
         print("⚠️ TG_BOT_TOKEN / TG_CHAT_ID 미설정 → 텔레그램 알림 건너뜀")
-        return
+        return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = urllib.parse.urlencode({
         'chat_id': chat_id,
@@ -75,14 +88,34 @@ def send_telegram(text):
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
         print("📨 텔레그램 알림 전송 완료")
+        return True
+    except urllib.error.HTTPError as e:
+        # 텔레그램은 실패 사유를 본문에 담아준다 (예: chat not found, Unauthorized)
+        detail = ''
+        try:
+            detail = e.read().decode(errors='ignore')
+        except Exception:
+            pass
+        print(f"⚠️ 텔레그램 전송 실패(HTTP {e.code}): {detail or e}")
+        return False
     except Exception as e:
         print(f"⚠️ 텔레그램 전송 실패: {e}")
+        return False
 
 
-def check_thresholds(metrics):
-    """metrics(dict)를 THRESHOLDS와 비교해 걸린 조건 목록을 돌려준다. 값이 None인 필드는 건너뛴다."""
+def fail(message):
+    """설정 오류 등으로 더 진행할 수 없을 때: 로그 + 텔레그램 알림 + 종료."""
+    print(message)
+    send_telegram(f"🚨 <b>DIA 수집 중단</b>\n<code>{html_lib.escape(message)}</code>")
+    sys.exit(1)
+
+
+def check_thresholds(metrics, thresholds=None):
+    """metrics(dict)를 임계값 목록과 비교해 걸린 조건 목록을 돌려준다. 값이 None인 필드는 건너뛴다."""
+    if thresholds is None:
+        thresholds = THRESHOLDS
     hits = []
-    for field, op, limit, desc in THRESHOLDS:
+    for field, op, limit, desc in thresholds:
         val = metrics.get(field)
         if val is None:
             continue  # 본문에서 값을 못 찾은 필드 — 가짜 0으로 오탐하지 않음
@@ -93,13 +126,73 @@ def check_thresholds(metrics):
     return hits
 
 
+def print_chat_ids():
+    """TG_BOT_TOKEN으로 getUpdates를 조회해 최근 대화의 chat_id를 출력한다 (--chat-id).
+
+    봇과의 대화창을 열어 아무 메시지나 한 번 보낸 뒤 실행하면 여기에 chat_id가 뜬다.
+    """
+    token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
+    if not token:
+        print("❌ TG_BOT_TOKEN이 없습니다. .env에 봇 토큰을 넣고 `set -a && source .env && set +a` 후 다시 실행하세요.")
+        sys.exit(1)
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=15) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        print(f"❌ getUpdates 실패(HTTP {e.code}) — 봇 토큰이 맞는지 확인하세요.")
+        sys.exit(1)
+    except Exception as e:
+        print(f"❌ getUpdates 실패: {e}")
+        sys.exit(1)
+    if not data.get('ok'):
+        print(f"❌ 텔레그램 응답 오류: {data}")
+        sys.exit(1)
+    chats = {}
+    for upd in data.get('result', []):
+        msg = upd.get('message') or upd.get('channel_post') or {}
+        chat = msg.get('chat') or {}
+        if 'id' in chat:
+            chats[chat['id']] = chat.get('title') or chat.get('username') or chat.get('first_name') or ''
+    if not chats:
+        print("ℹ️ 최근 업데이트가 없습니다. 봇 대화창에서 아무 메시지나 한 번 보낸 뒤 다시 실행하세요.")
+        print("   (그룹으로 받으려면 봇을 그룹에 추가하고 그 그룹에 메시지를 보내세요.)")
+        return
+    print("✅ 발견된 chat_id (아래 값을 .env의 TG_CHAT_ID에 넣으세요):")
+    for cid, name in chats.items():
+        print(f"   TG_CHAT_ID={cid}    ← {name}")
+
+
+def send_test_message():
+    """실제 일일 요약과 같은 형식의 샘플 메시지를 보낸다 (--test-telegram)."""
+    sample = "\n".join([
+        "📊 <b>DIA 일일 수집</b> (테스트)",
+        "수집 8건 · 이상 1건 · 오프라인 0건",
+        "\n⚠️ <b>이상 감지</b>",
+        "• [Leaders_healthcare] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
+        "\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>",
+        "• [예시거래처] TEST-0000",
+        "\n<i>dia.py --test-telegram 테스트 메시지입니다.</i>",
+    ])
+    return send_telegram(sample)
+
+
 # ─── 순수 함수 (tests.py에서 검증) ───
 def extract_value(pattern, body):
-    """본문에서 수치 하나를 추출. 못 찾거나 숫자로 해석 불가면 None (값 0과 '못 찾음'을 구분)."""
+    """본문에서 수치 하나를 추출. 못 찾거나 숫자로 해석 불가면 None (값 0과 '못 찾음'을 구분).
+
+    '210:21'(시:분) 형식은 소수 시간(210.35)으로 환산한다.
+    """
     match = re.search(pattern, body, re.IGNORECASE)
     if not match:
         return None
-    val = match.group(1).replace(',', '.')  # 장비 메일의 콤마는 소수점 표기 (0,03 -> 0.03)
+    raw = match.group(1)
+    if ':' in raw:  # 시:분 카운터 → 소수 시간
+        hours, _, minutes = raw.partition(':')
+        try:
+            return round(int(hours) + int(minutes) / 60, 4)
+        except ValueError:
+            return None
+    val = raw.replace(',', '.')  # 장비 메일의 콤마는 소수점 표기 (0,03 -> 0.03)
     if val.startswith('.'):
         val = '0' + val
     try:
@@ -126,23 +219,50 @@ def parse_serial(subject):
     return None
 
 
+def dedup_key(msg_id, subject, mail_dt):
+    """중복 방지 키. Message-ID가 없는 메일은 시리얼+수신시각으로 결정적인 합성 키를 만든다.
+
+    장비 펌웨어의 자체 SMTP는 Message-ID를 생략하기도 하는데, 그런 메일이 키 없이 통과하면
+    48시간 창 안에서 매 실행마다 중복 기록되고 재실행 시 가짜 계수기 리셋까지 만든다.
+    """
+    msg_id = (msg_id or '').strip()
+    if msg_id:
+        return msg_id
+    return f"<synthetic:{parse_serial(subject) or 'UNKNOWN'}:{mail_dt.strftime('%Y%m%d%H%M%S')}>"
+
+
+def parse_sheet_date(cell):
+    """시트 날짜 표시값('2026-07-15', '2026. 7. 15' 등)을 date로. 실패하면 None."""
+    nums = re.findall(r'\d+', str(cell) if cell is not None else '')
+    if len(nums) < 3:
+        return None
+    try:
+        return datetime.date(int(nums[0]), int(nums[1]), int(nums[2]))
+    except ValueError:
+        return None
+
+
 def html_to_text(raw):
     """HTML 본문에서 태그를 걷어내 라벨-값 사이에 태그가 끼어도 수치를 찾을 수 있게 한다."""
     return html_lib.unescape(re.sub(r'<[^>]+>', ' ', raw))
 
 
 def get_body(msg):
-    """메일 본문 추출. text/plain 우선, 없으면 text/html을 텍스트로 변환."""
+    """메일 본문 추출. 내용 있는 text/plain 우선, 없으면 text/html을 텍스트로 변환. 첨부는 제외."""
     if msg.is_multipart():
         html_body = ''
         for part in msg.walk():
+            if part.get_content_disposition() == 'attachment':
+                continue  # 첨부파일(로그 등)이 본문으로 오인되지 않게
             ctype = part.get_content_type()
             payload = part.get_payload(decode=True)
             if payload is None:
                 continue
             if ctype == 'text/plain':
-                return payload.decode(errors='ignore')
-            if ctype == 'text/html' and not html_body:
+                text = payload.decode(errors='ignore')
+                if text.strip():
+                    return text  # 빈 plain 파트는 지나쳐야 HTML 폴백이 살아난다
+            elif ctype == 'text/html' and not html_body:
                 html_body = html_to_text(payload.decode(errors='ignore'))
         return html_body
     payload = msg.get_payload(decode=True)
@@ -204,37 +324,52 @@ def parse_mail_dt(raw_date):
 
 
 # ─── 환경/인증 ───
+if gspread is not None:
+    class LimitedBackOffHTTPClient(gspread.BackOffHTTPClient):
+        """재시도 횟수에 상한을 둔 백오프 클라이언트.
+
+        gspread의 BackOffHTTPClient는 종료 조건 결함(wait이 항상 상한 이하)으로 지속 장애 시
+        무한 재시도한다. 상한을 넘으면 백오프 없이 한 번만 더 시도해 오류를 그대로 드러내어
+        잡이 조용히 매달리는 대신 실패 알림 경로가 동작하게 한다. (6회 재시도 ≈ 누적 2분 대기)
+        """
+        _MAX_RETRIES = 6
+
+        def request(self, *args, **kwargs):
+            if self._NR_BACKOFF > self._MAX_RETRIES:
+                self._NR_BACKOFF = 0
+                return super(gspread.BackOffHTTPClient, self).request(*args, **kwargs)
+            return super().request(*args, **kwargs)
+
+
 def require_env(*names):
     missing = [n for n in names if not (os.environ.get(n) or '').strip()]
     if missing:
-        for n in missing:
-            print(f"❌ GitHub Secrets에 {n} 값이 비어 있습니다. 저장소 Settings → Secrets에서 등록했는지 확인하세요.")
-        sys.exit(1)
+        fail("❌ GitHub Secrets에 다음 값이 비어 있습니다: " + ", ".join(missing)
+             + " — 저장소 Settings → Secrets에서 등록했는지 확인하세요.")
 
 
 def get_gspread_client():
+    if gspread is None:
+        fail("❌ gspread가 설치돼 있지 않습니다. `pip install -r requirements.txt`로 설치하세요.")
     path = 'credentials.json'
     if not os.path.exists(path):
-        print("❌ credentials.json 파일이 없습니다. GCP_JSON 비밀값이 등록됐는지 확인하세요.")
-        sys.exit(1)
+        fail("❌ credentials.json 파일이 없습니다. GCP_JSON 비밀값이 등록됐는지 확인하세요.")
     try:
         with open(path) as f:
             json.load(f)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        print("❌ GCP_JSON 비밀값이 비어 있거나 잘못 붙여넣어졌습니다. 열쇠 파일 내용을 처음 {부터 마지막 }까지 통째로 다시 붙여넣으세요.")
-        sys.exit(1)
-    # BackOffHTTPClient: 구글 API가 일시적으로 실패(429/5xx)해도 자동 재시도
-    return gspread.service_account(filename=path, http_client=gspread.BackOffHTTPClient)
+        fail("❌ GCP_JSON 비밀값이 비어 있거나 잘못 붙여넣어졌습니다. 열쇠 파일 내용을 처음 {부터 마지막 }까지 통째로 다시 붙여넣으세요.")
+    # 구글 API가 일시적으로 실패(429/5xx)해도 자동 재시도 (상한 있음 — 위 클래스 참조)
+    return gspread.service_account(filename=path, http_client=LimitedBackOffHTTPClient)
 
 
 def open_doc(gc):
     try:
         return gc.open_by_key(os.environ['SHEET_ID'].strip())
     except gspread.exceptions.SpreadsheetNotFound:
-        print("❌ SHEET_ID로 시트를 찾을 수 없습니다. 시트 주소의 /d/와 /edit 사이 문자열을 다시 복사하세요.")
+        fail("❌ SHEET_ID로 시트를 찾을 수 없습니다. 시트 주소의 /d/와 /edit 사이 문자열을 다시 복사하세요.")
     except PermissionError:
-        print("❌ 시트에 접근할 권한이 없습니다. 서비스 계정(로봇 이메일)을 시트에 '편집자'로 공유했는지 확인하세요.")
-    sys.exit(1)
+        fail("❌ 시트에 접근할 권한이 없습니다. 서비스 계정(로봇 이메일)을 시트에 '편집자'로 공유했는지 확인하세요.")
 
 
 def imap_login():
@@ -248,14 +383,13 @@ def imap_login():
     try:
         mail.login(naver_id, naver_pw)
     except imaplib.IMAP4.error as e:
-        print(
+        fail(
             "❌ 네이버 IMAP 로그인 실패. 다음을 확인하세요:\n"
             "  1) 네이버 메일 > 환경설정 > POP3/IMAP 설정에서 IMAP/SMTP '사용' 상태인지\n"
             "  2) 일반 비밀번호가 아니라 '애플리케이션 비밀번호'를 NAVER_PW에 넣었는지 (2단계 인증 필수)\n"
             "  3) NAVER_ID가 도메인 없는 아이디인지 (예: hong@naver.com이 아니라 hong)\n"
             f"  원본 오류: {e}"
         )
-        sys.exit(1)
     return mail
 
 
@@ -281,8 +415,7 @@ def process_emails():
         spec_sheet = doc.worksheet('장비설정')
         raw_sheet = doc.worksheet('통합RawData')
     except gspread.exceptions.WorksheetNotFound as e:
-        print(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '통합RawData'인지 확인하세요.")
-        sys.exit(1)
+        fail(f"❌ 시트에서 탭을 찾지 못했습니다: {e}. 탭 이름이 '장비설정', '통합RawData'인지 확인하세요.")
 
     spec_map = {}
     for d in spec_sheet.get_all_records():
@@ -291,24 +424,33 @@ def process_emails():
             spec_map[sn] = {'spec': parse_spec(d.get('장비스펙', ''), sn), 'name': d.get('거래처명', '미등록')}
 
     existing_rows = raw_sheet.get_all_values()
-    if not existing_rows:
+    if not any(existing_rows):  # gspread는 빈 시트에서 [[]]를 돌려주므로 not existing_rows로는 못 잡는다
         raw_sheet.append_row(COLUMNS, value_input_option='RAW')
 
-    # 기존 행에서 (1) 이미 기록한 메일의 Message-ID, (2) 장비별 마지막 MB 값을 한 번에 수집
+    # 기존 행에서 (1) 이미 기록한 메일의 중복 방지 키, (2) 장비별 최신 (날짜, MB),
+    # (3) MessageID 없던 구버전 행의 (날짜, 시리얼) — 업그레이드 직후 이틀치 중복 방지 — 을 한 번에 수집
     seen_ids = set()
-    last_mb_map = {}
+    last_mb_map = {}   # serial -> (기록 날짜, MB). 날짜는 지연 도착한 과거 메일의 가짜 리셋 방지용.
+    legacy_pairs = set()
     for row in existing_rows:
-        if len(row) > COL_MSGID and row[COL_MSGID].strip():
-            seen_ids.add(row[COL_MSGID].strip())
-        if len(row) > COL_MB:
-            serial = row[COL_SERIAL].strip()
-            if serial and serial != 'UNKNOWN':
-                try:
-                    mb = float(row[COL_MB].replace(',', ''))  # 시트 표시값의 콤마는 천단위 구분
-                except ValueError:
-                    continue  # 헤더 행, 빈 칸 등
-                if mb > 0:
-                    last_mb_map[serial] = mb
+        if len(row) <= COL_MB:
+            continue
+        row_date = parse_sheet_date(row[0])
+        serial = str(row[COL_SERIAL]).strip()
+        msgid = str(row[COL_MSGID]).strip() if len(row) > COL_MSGID else ''
+        if msgid:
+            seen_ids.add(msgid)
+        elif row_date and serial:
+            legacy_pairs.add((row_date, serial))
+        if serial and serial != 'UNKNOWN' and row_date:
+            try:
+                mb = float(str(row[COL_MB]).replace(',', ''))  # 시트 표시값의 콤마는 천단위 구분
+            except ValueError:
+                continue  # 헤더 행, 빈 칸 등
+            if mb > 0:
+                prev = last_mb_map.get(serial)
+                if prev is None or row_date >= prev[0]:  # 같은 날짜면 나중 행 우선
+                    last_mb_map[serial] = (row_date, mb)
 
     # --- 메일 서버 접속 (네이버) ---
     mail = imap_login()
@@ -323,89 +465,112 @@ def process_emails():
     print(f"🔎 {cutoff_time.strftime('%Y-%m-%d %H:%M')}(한국시간) 이후 heartbeat 메일 수집 중...")
 
     # 1차: 헤더만 훑어서 대상 메일 선별 (BODY.PEEK: 다른 메일의 읽음 표시를 건드리지 않음)
+    # 연결 수준 오류(abort/타임아웃)는 메일별 except가 삼키면 안 된다 — 남은 메일마다 60초씩
+    # 타임아웃을 반복하며 잡이 매달리므로, 바깥에서 잡아 지금까지 수집분만이라도 기록한다.
     candidates = []
     seen_serials = set()   # 오늘(한국시간) heartbeat가 온 시리얼 — 오프라인 감지용
-    msg_ids = data[0].split() if data[0] else []
-    for m_id in msg_ids:
-        try:
-            _, hdr_data = mail.fetch(m_id, '(BODY.PEEK[HEADER.FIELDS (SUBJECT DATE MESSAGE-ID)])')
-            hdr = email.message_from_bytes(hdr_data[0][1])
-            subject = decode_subject(hdr.get('Subject'))
-            if 'heartbeat' not in subject.lower():
-                continue
-            mail_dt = parse_mail_dt(hdr.get('Date'))
-            if mail_dt is None or mail_dt < cutoff_time:
-                continue
-            if mail_dt.date() == now.date():
-                s = parse_serial(subject)
-                if s:
-                    seen_serials.add(s)  # 중복 여부와 무관하게 '오늘 살아있음'은 기록
-            msg_id = (hdr.get('Message-ID') or '').strip()
-            if msg_id and msg_id in seen_ids:
-                continue  # 이미 시트에 있는 메일 — 수동 실행·재실행이 겹쳐도 중복 기록 없음
-            candidates.append((mail_dt, m_id, subject, msg_id))
-        except Exception as e:
-            print(f"⚠️ 메일 헤더 처리 실패, 건너뜁니다: {e}")
-
-    # 2차: 시간순으로 본문을 읽어 계산 (같은 장비 메일이 여러 통이어도 diff가 순서대로 이어지게)
-    candidates.sort(key=lambda c: c[0])
     all_final_data = []
     alert_lines = []
     run_seen_ids = set()
+    header_errors = 0
+    fetch_error = None
 
-    for mail_dt, m_id, subject, msg_id in candidates:
-        try:
-            if msg_id and msg_id in run_seen_ids:
-                continue
-            _, msg_data = mail.fetch(m_id, '(BODY.PEEK[])')
-            msg = email.message_from_bytes(msg_data[0][1])
-            body = get_body(msg)
-            values = parse_fields(body)
+    try:
+        msg_ids = data[0].split() if data[0] else []
+        for m_id in msg_ids:
+            try:
+                _, hdr_data = mail.fetch(m_id, '(BODY.PEEK[HEADER.FIELDS (SUBJECT DATE MESSAGE-ID)])')
+                hdr = email.message_from_bytes(hdr_data[0][1])
+                subject = decode_subject(hdr.get('Subject'))
+                if 'heartbeat' not in subject.lower():
+                    continue
+                mail_dt = parse_mail_dt(hdr.get('Date'))
+                if mail_dt is None or mail_dt < cutoff_time:
+                    continue
+                serial = parse_serial(subject)
+                if serial and mail_dt.date() == now.date():
+                    seen_serials.add(serial)  # 중복 여부와 무관하게 '오늘 살아있음'은 기록
+                msg_id = dedup_key(hdr.get('Message-ID'), subject, mail_dt)
+                if msg_id in seen_ids:
+                    continue  # 이미 시트에 있는 메일 — 수동 실행·재실행이 겹쳐도 중복 기록 없음
+                if serial and (mail_dt.date(), serial) in legacy_pairs:
+                    continue  # MessageID 열 도입 전에 기록된 메일 — 업그레이드 직후 재수집 방지
+                candidates.append((mail_dt, m_id, subject, msg_id))
+            except (imaplib.IMAP4.abort, OSError):
+                raise  # 연결이 죽은 것 — 메일별 재시도는 무의미
+            except Exception as e:
+                header_errors += 1
+                print(f"⚠️ 메일 헤더 처리 실패, 건너뜁니다: {e}")
 
-            if not body.strip() or values['MB'] is None:
-                print(f"⚠️ 본문에서 MB 값을 찾지 못해 건너뜁니다 (제목: {subject})")
-                continue  # 0.0으로 잘못 기록하면 다음 날 사용량 계산까지 오염되므로 누락이 낫다
+        # 2차: 시간순으로 본문을 읽어 계산 (같은 장비 메일이 여러 통이어도 diff가 순서대로 이어지게)
+        candidates.sort(key=lambda c: c[0])
 
-            serial = parse_serial(subject) or 'UNKNOWN'
-            curr_mb = values['MB']
-            device = spec_map.get(serial)
+        for mail_dt, m_id, subject, msg_id in candidates:
+            try:
+                if msg_id in run_seen_ids:
+                    continue
+                _, msg_data = mail.fetch(m_id, '(BODY.PEEK[])')
+                msg = email.message_from_bytes(msg_data[0][1])
+                body = get_body(msg)
+                values = parse_fields(body)
 
-            if device is None:
-                # 미등록/식별 실패 장비: 원시값만 기록. 장비설정에 등록하면 다음 실행부터 계산됨.
-                print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 원시값만 기록합니다.")
-                name = '미등록'
-                diff_hours = actual_usage = pf_conv = theory = ''
-            else:
-                name = device['name']
-                diff_hours, actual_usage, theory = compute_usage(
-                    curr_mb, last_mb_map.get(serial), values['WT'], device['spec'])
-                pf_conv = round(values['PF'] / PF_DIVISOR, 4) if values['PF'] is not None else ''
+                if not body.strip() or values['MB'] is None:
+                    print(f"⚠️ 본문에서 MB 값을 찾지 못해 건너뜁니다 (제목: {subject})")
+                    continue  # 0.0으로 잘못 기록하면 다음 날 사용량 계산까지 오염되므로 누락이 낫다
 
-            if serial != 'UNKNOWN' and curr_mb > 0:
-                last_mb_map[serial] = curr_mb  # 같은 실행 안의 다음 메일도 올바른 직전값을 보게
+                serial = parse_serial(subject) or 'UNKNOWN'
+                curr_mb = values['MB']
+                device = spec_map.get(serial)
+                last = last_mb_map.get(serial)  # (날짜, MB) 또는 None
 
-            # 임계값 알림 판정
-            metrics = {k.lower(): v for k, v in values.items()}
-            for desc, label, val in check_thresholds(metrics):
-                alert_lines.append(
-                    f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
+                if device is None:
+                    # 미등록/식별 실패 장비: 원시값만 기록. 장비설정에 등록하면 다음 실행부터 계산됨.
+                    print(f"⚠️ 장비설정에 없는 시리얼: {serial} (제목: {subject}) — 원시값만 기록합니다.")
+                    name = '미등록'
+                    diff_hours = actual_usage = pf_conv = theory = ''
+                elif last and mail_dt.date() < last[0]:
+                    # 시트에 더 최신 기록이 있는 과거 메일(지연 도착): diff가 가짜 리셋을 만들므로 원시값만.
+                    print(f"⚠️ 시트에 더 최신 기록이 있는 과거 메일: {serial} ({mail_dt.strftime('%Y-%m-%d')}) — 원시값만 기록합니다.")
+                    name = device['name']
+                    diff_hours = actual_usage = pf_conv = theory = ''
+                else:
+                    name = device['name']
+                    diff_hours, actual_usage, theory = compute_usage(
+                        curr_mb, last[1] if last else None, values['WT'], device['spec'])
+                    pf_conv = round(values['PF'] / PF_DIVISOR, 4) if values['PF'] is not None else ''
 
-            def cell(v):
-                return v if v is not None else ''  # 못 찾은 값은 가짜 0 대신 빈칸으로
+                if serial != 'UNKNOWN' and curr_mb > 0 and (not last or mail_dt.date() >= last[0]):
+                    last_mb_map[serial] = (mail_dt.date(), curr_mb)  # 같은 실행 안의 다음 메일도 올바른 직전값을 보게
 
-            all_final_data.append([
-                mail_dt.strftime('%Y-%m-%d'), mail_dt.strftime('%A'), name, serial,
-                cell(values['EVB']), cell(values['RO']), cell(values['HPP']), cell(values['PF']),
-                curr_mb, cell(values['FF']), cell(values['UV']), cell(values['TOT']),
-                cell(values['CO']), cell(values['CD']), cell(values['INT']), cell(values['WT']),
-                diff_hours, actual_usage, pf_conv, theory, msg_id,
-            ])
-            if msg_id:
+                # 임계값 알림 판정
+                metrics = {k.lower(): v for k, v in values.items()}
+                for desc, label, val in check_thresholds(metrics):
+                    alert_lines.append(
+                        f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
+
+                def cell(v):
+                    return v if v is not None else ''  # 못 찾은 값은 가짜 0 대신 빈칸으로
+
+                all_final_data.append([
+                    mail_dt.strftime('%Y-%m-%d'), mail_dt.strftime('%A'), name, serial,
+                    cell(values['EVB']), cell(values['RO']), cell(values['HPP']), cell(values['PF']),
+                    curr_mb, cell(values['FF']), cell(values['UV']), cell(values['TOT']),
+                    cell(values['CO']), cell(values['CD']), cell(values['INT']), cell(values['WT']),
+                    diff_hours, actual_usage, pf_conv, theory, msg_id,
+                ])
                 run_seen_ids.add(msg_id)
-        except Exception as e:
-            print(f"⚠️ 메일 처리 실패, 건너뜁니다 (제목: {subject}): {e}")
-
-    mail.logout()
+            except (imaplib.IMAP4.abort, OSError):
+                raise
+            except Exception as e:
+                print(f"⚠️ 메일 처리 실패, 건너뜁니다 (제목: {subject}): {e}")
+    except (imaplib.IMAP4.abort, OSError) as e:
+        fetch_error = e
+        print(f"⚠️ 메일 서버 연결 오류 — 지금까지 수집한 것만 기록합니다: {e}")
+    finally:
+        try:
+            mail.logout()  # 이미 죽은 연결이면 logout도 던지므로, 수집분을 지키기 위해 무시
+        except Exception:
+            pass
 
     if all_final_data:
         # RAW: 시리얼번호가 숫자여도 문자열 그대로 저장되어 다음 실행의 직전값 조회가 어긋나지 않음
@@ -416,18 +581,24 @@ def process_emails():
 
     # --- 오프라인 감지: 등록된 시리얼인데 오늘 heartbeat가 안 온 장비 ---
     # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로
-    # 9시 30분(한국시간) 이후 실행에서만 판정한다.
-    if now.timetz().replace(tzinfo=None) >= datetime.time(9, 30):
-        offline = sorted(set(spec_map.keys()) - seen_serials)
-    else:
+    # 9시 30분(한국시간) 이후 실행에서만, 그리고 메일 확인이 온전했던 실행에서만 판정한다.
+    offline_skip = None
+    if fetch_error is not None or header_errors:
+        offline_skip = f"판정 생략(메일 확인 실패 {header_errors}건)" if fetch_error is None else "판정 생략(연결 오류)"
+    elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
+        offline_skip = "판정 생략(9시 30분 이전 실행)"
+    if offline_skip:
         offline = []
-        print("ℹ️ 오전 9시 30분 이전 실행 — 오프라인 판정은 건너뜁니다.")
+        print(f"ℹ️ 오프라인 감지: {offline_skip}")
+    else:
+        offline = sorted(set(spec_map.keys()) - seen_serials)
     offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
     # --- 텔레그램 일일 요약 전송 ---
+    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
     summary = [
         f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
-        f"수집 {len(all_final_data)}건 · 이상 {len(alert_lines)}건 · 오프라인 {len(offline_lines)}건",
+        f"수집 {len(all_final_data)}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
     ]
     if alert_lines:
         summary.append("\n⚠️ <b>이상 감지</b>")
@@ -439,9 +610,22 @@ def process_emails():
 
     record_last_run(doc, now)
 
+    if fetch_error is not None:
+        # 수집분은 기록했지만 일부 메일을 처리하지 못했다 — 실패로 표시해 알림 경로를 태운다.
+        # 놓친 메일은 다음 실행의 48시간 창이 자동으로 메꾼다.
+        print(f"❌ 연결 오류로 일부 메일을 처리하지 못했습니다: {fetch_error}")
+        sys.exit(1)
+
 
 # --- 실제 실행부 ---
 if __name__ == '__main__':
+    # 로컬 점검용 서브커맨드 (메일 수집 없이 텔레그램만 확인)
+    if '--chat-id' in sys.argv:
+        print_chat_ids()
+        sys.exit(0)
+    if '--test-telegram' in sys.argv:
+        sys.exit(0 if send_test_message() else 1)
+
     require_env('NAVER_ID', 'NAVER_PW', 'SHEET_ID')
     try:
         process_emails()
