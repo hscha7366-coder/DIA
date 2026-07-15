@@ -1,6 +1,6 @@
 # 02 — 워크플로우 분리 + 동시성 직렬화
 
-Status: ready-for-agent
+Status: done
 Parent: ../spec.md · 관련: [ADR 0001](../../../docs/adr/0001-init-cron-split.md)
 
 ## What to build

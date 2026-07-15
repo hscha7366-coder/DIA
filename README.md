@@ -45,7 +45,12 @@ python dia.py
 
 ## 자동 실행 (GitHub Actions)
 
-`.github/workflows/run.yml`이 매일 한 번(00:37 UTC = 한국 시간 09:37) 스크립트를 돌립니다. Actions 탭에서 `Run workflow` 버튼으로 수동 실행도 됩니다 — 언제 눌러도 즉시 실행되고, 이미 기록된 메일은 중복되지 않습니다.
+워크플로우가 둘로 나뉘어 있습니다.
+
+- **`.github/workflows/cron.yml`** — 일상 수집. 매일 한 번(00:37 UTC = 한국 시간 09:37) 최근 이틀치를 훑습니다. Actions 탭에서 `Run workflow` 버튼으로 수동 재실행도 됩니다 — 언제 눌러도 즉시 실행되고, 이미 기록된 메일은 중복되지 않습니다.
+- **`.github/workflows/init.yml`** — 1회성 전체 백필(수동 전용). Actions 탭에서 `Run workflow`로 실행하며, 선택 입력 `since`(YYYY-MM-DD)를 비우면 메일함 전체를, 채우면 그 날 이후만 파싱해 **누락분만** 적재합니다. 받은편지함이 아주 크면 `since`로 범위를 좁혀 타임아웃을 피하세요. 여러 번 눌러도 이미 기록된 메일은 건너뜁니다.
+
+두 워크플로우는 하나의 `concurrency` group(`dia-collect`)으로 묶여 동시에 겹쳐 돌지 않습니다(같은 시트에 중복 기록 방지).
 
 동작하려면 저장소 Settings → Secrets and variables → Actions에 아래를 등록해야 합니다. 앞 네 개는 필수, 뒤 두 개는 텔레그램 알림을 쓸 때만 넣으면 됩니다.
 
