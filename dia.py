@@ -415,7 +415,13 @@ def process_emails():
         print("📭 새로 기록할 메일이 없습니다.")
 
     # --- 오프라인 감지: 등록된 시리얼인데 오늘 heartbeat가 안 온 장비 ---
-    offline = sorted(set(spec_map.keys()) - seen_serials)
+    # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로
+    # 9시 30분(한국시간) 이후 실행에서만 판정한다.
+    if now.timetz().replace(tzinfo=None) >= datetime.time(9, 30):
+        offline = sorted(set(spec_map.keys()) - seen_serials)
+    else:
+        offline = []
+        print("ℹ️ 오전 9시 30분 이전 실행 — 오프라인 판정은 건너뜁니다.")
     offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
     # --- 텔레그램 일일 요약 전송 ---
