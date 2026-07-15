@@ -18,3 +18,4 @@ structure gate r2: APPROVE (0 findings) — S-1 해소 확인. walking skeleton 
 stage 4 (build) #02: done — run.yml→cron.yml 개명 + init.yml 신설, 공유 concurrency group dia-collect. YAML 파싱 검증(pyyaml 격리 설치), since env-주입 방지. /code-review(Standards 하드0·판단4 / Spec 0결함): #1·#2(주석 fail-loud 근거·숫자인용) 적용. README 갱신. 커밋 2e69ba4. 이슈 #02 done. 남은: #03.
 stage 4 (build) #03: done — equipment_rows_to_add reconciliation + 배선. /code-review(Standards 하드0 / Spec 1: 복구 테스트 약함) 반영: union을 순수함수(existing/this_run 분리)로 옮겨 복구 속성 결정적 검증. 커밋 ef805f9. 이슈 #03 done.
 stage 5 (ship): 검증 증거 확보 — HEAD ef805f9, tests 153 assertion 그린, YAML/compile/arg fail-fast OK. verification.md 작성(결정적 검증 + 수동 스모크 + 운영 선행조건 구분). release 게이트 실행 예정.
+release gate r1: needs-attention (HIGH2/MED1) — RL-1(빈스펙→45 조작)·RL-2(마이그레이션 미가드)·RL-3(스킵→완료오인) 전부 accept. 수정 abce40a(parse_spec None·raw_header_matches 가드·run_incomplete). 라이브 스모크 (b) 병합전 운영자 게이트로 waiver. verification.md 갱신(162 assertion). r2 재검증 예정.

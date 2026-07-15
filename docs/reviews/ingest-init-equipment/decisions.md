@@ -20,3 +20,10 @@ S-1 accept — Partial init failures emit a success notice before failing (build
 ### structure r2
 
 APPROVE (0 findings) — S-1 해소 확인(init 부분실패→'백필 중단' 통지, 회귀 고정). 수정이 새 결함 없음. structure 게이트 통과.
+
+### release r1
+
+RL-1 accept — Blank auto-created specs become fabricated 45-unit usage (parse_spec 빈칸/무효/0이하→None(미설정), spec None이면 원시값만; DEFAULT_SPEC 제거; 순수 회귀). fix: abce40a
+RL-2 accept — Live 21→24-column migration unverified/unguarded (raw_header_matches로 헤더 불일치 시 fail() 실행 거부; README 24열·마이그레이션·자동등록 반영; 순수 테스트). fix: abce40a
+RL-3 accept — Skipped message failures still produce "완료" (body_errors + run_incomplete; init 불완전→'중단'+exit1, cron 현행 자기치유; 순수 테스트). fix: abce40a
+WAIVED by user: 라이브 I/O 스모크(next_step #4)는 병합 전 운영자 게이트로 이연(옵션 b). 이 환경에 IMAP/Sheets/Telegram 자격증명 없어 결정적 실행 불가 — 헤더 가드가 마이그레이션을 코드로 강제하고, 운영자가 24열 마이그레이션 후 init.yml 수동 실행을 스모크로 삼는다(verification.md 체크리스트). 사용자 승인 2026-07-15.
