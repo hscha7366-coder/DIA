@@ -5,10 +5,11 @@ from email.message import EmailMessage
 
 from dia import (
     BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, COLUMNS, DEFAULT_SPEC, FIELDS, FW_PATTERN, KST,
-    MCDP_PATTERN, THRESHOLDS,
+    MCDP_PATTERN, THRESHOLDS, WINDOW_HOURS,
     check_thresholds, compute_usage, decode_subject, dedup_key, extract_raw, extract_value,
     get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
     parse_sheet_date, parse_spec, pick_name, build_spec_map,
+    parse_cli, resolve_window, build_run_notice,
 )
 
 failures = []
@@ -225,6 +226,54 @@ check("MCDP는 MB 바로 뒤", COLUMNS.index('MCDP'), 9)
 check("CD2는 CD 바로 뒤", COLUMNS.index('CD2'), 15)
 check("MessageID 열 위치(신규 열 반영 후)", COL_MSGID, 22)
 check("펌웨어가 맨 끝 열", COLUMNS.index('펌웨어'), len(COLUMNS) - 1)
+
+# ── parse_cli: argv → (mode, since). 무효 since는 fail-fast(ValueError) ──
+def raises_valueerror(fn):
+    try:
+        fn()
+        return False
+    except ValueError:
+        return True
+
+check("무플래그 → cron", parse_cli([]), ('cron', None))
+check("일반 인자만 → cron", parse_cli(['foo', 'bar']), ('cron', None))
+check("--init → init(since None)", parse_cli(['--init']), ('init', None))
+check("--init --since 파싱", parse_cli(['--init', '--since', '2026-01-01']), ('init', datetime.date(2026, 1, 1)))
+check("--since만 있어도 날짜 파싱", parse_cli(['--since', '2026-03-05']), ('cron', datetime.date(2026, 3, 5)))
+check("무효 since 형식 → ValueError", raises_valueerror(lambda: parse_cli(['--init', '--since', 'notadate'])), True)
+check("13월 since → ValueError", raises_valueerror(lambda: parse_cli(['--init', '--since', '2026-13-40'])), True)
+check("--since 값 없음 → ValueError", raises_valueerror(lambda: parse_cli(['--init', '--since'])), True)
+
+# ── resolve_window: (IMAP 검색 기준, per-mail cutoff) ──
+rw_now = datetime.datetime(2026, 7, 15, 12, 0, tzinfo=KST)
+cron_crit, cron_cut = resolve_window('cron', None, rw_now)
+check("cron cutoff = now - WINDOW_HOURS", cron_cut, rw_now - datetime.timedelta(hours=WINDOW_HOURS))
+check("cron 검색 = (cutoff-1일) SINCE",
+      cron_crit, f"(SINCE {(cron_cut - datetime.timedelta(days=1)).strftime('%d-%b-%Y')})")
+init_crit, init_cut = resolve_window('init', datetime.date(2026, 1, 10), rw_now)
+check("init+since cutoff = 그 날 00:00 KST", init_cut, datetime.datetime(2026, 1, 10, 0, 0, tzinfo=KST))
+check("init+since 검색 = (since-1일) SINCE",
+      init_crit, f"(SINCE {datetime.date(2026, 1, 9).strftime('%d-%b-%Y')})")
+full_crit, full_cut = resolve_window('init', None, rw_now)
+check("init 전체 cutoff None(모든 메일 통과)", full_cut, None)
+check("init 전체 검색 = ALL", full_crit, 'ALL')
+
+# ── build_run_notice: init 완료 통지(억제) vs cron 일일 요약 ──
+brn_now = datetime.datetime(2026, 7, 15, 10, 0, tzinfo=KST)
+init_notice = build_run_notice('init', brn_now, 342, window_desc='전체')
+check("init 통지: 백필 완료 문구", '백필 완료' in init_notice, True)
+check("init 통지: 신규 적재 건수", '342건' in init_notice, True)
+check("init 통지: 범위 표시", '전체' in init_notice, True)
+check("init 통지: 이상 감지 라인 없음(억제)", '이상 감지' in init_notice, False)
+check("init 통지: 오프라인 라인 없음(억제)", '오프라인' in init_notice, False)
+cron_notice = build_run_notice('cron', brn_now, 8,
+                               alert_lines=['• [A] X — CD 0.1 (CD=0.12)'], offline_lines=['• [B] Y'])
+check("cron 통지: 일일 수집 제목", '일일 수집' in cron_notice, True)
+check("cron 통지: 요약 라인", '수집 8건 · 이상 1건 · 오프라인 1건' in cron_notice, True)
+check("cron 통지: 이상 감지 섹션", '이상 감지' in cron_notice, True)
+check("cron 통지: 오프라인 섹션", '오프라인 (오늘 heartbeat 없음)' in cron_notice, True)
+check("cron 통지: offline_skip 표시",
+      '오프라인 판정 생략(연결 오류)' in build_run_notice('cron', brn_now, 0, offline_skip='판정 생략(연결 오류)'), True)
 
 if failures:
     print(f"❌ 테스트 {len(failures)}건 실패:")

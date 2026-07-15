@@ -1,6 +1,6 @@
 # 01 — init 모드 골격: argv·수집 창·완료 통지 (walking skeleton)
 
-Status: ready-for-agent
+Status: done
 Parent: ../spec.md · 관련: [ADR 0001](../../../docs/adr/0001-init-cron-split.md)
 
 ## What to build

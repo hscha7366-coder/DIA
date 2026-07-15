@@ -382,6 +382,76 @@ def parse_mail_dt(raw_date):
     return dt.astimezone(KST)
 
 
+def parse_cli(argv):
+    """실행 인자에서 (mode, since)를 뽑는다. 무효 since 형식은 ValueError로 즉시 실패.
+
+    mode : '--init'이 있으면 'init', 없으면 'cron'.
+    since: '--since YYYY-MM-DD'의 날짜(datetime.date). 없으면 None.
+    타이핑 실수(무효 날짜)가 조용히 메일함 전체 스캔으로 번지지 않게 fail-fast 한다.
+    """
+    mode = 'init' if '--init' in argv else 'cron'
+    since = None
+    if '--since' in argv:
+        i = argv.index('--since')
+        if i + 1 >= len(argv):
+            raise ValueError("--since 뒤에 날짜(YYYY-MM-DD)가 필요합니다.")
+        raw = argv[i + 1]
+        try:
+            since = datetime.date.fromisoformat(raw)
+        except ValueError:
+            raise ValueError(f"--since 값 {raw!r}이(가) YYYY-MM-DD 형식이 아닙니다.")
+    return mode, since
+
+
+def resolve_window(mode, since, now):
+    """수집 창을 결정해 (IMAP 검색 기준, per-mail cutoff)를 돌려준다.
+
+    - cron       : 최근 WINDOW_HOURS 창. cutoff = now − WINDOW_HOURS, 검색은 (cutoff−1일) SINCE.
+    - init+since : 그 날 00:00(KST)부터. 검색은 (since−1일) SINCE.
+    - init 전체  : cutoff 없음(모든 메일 통과), 검색은 ALL.
+    IMAP SINCE는 날짜 단위라 하루 여유를 두고, 정밀 컷은 호출부의 cutoff 비교가 담당한다.
+    cutoff가 None이면 호출부는 시각 필터를 걸지 않는다.
+    """
+    if mode == 'init' and since is None:
+        return 'ALL', None
+    if mode == 'init':
+        cutoff = datetime.datetime.combine(since, datetime.time.min, tzinfo=KST)
+        search_date = (since - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
+        return f'(SINCE {search_date})', cutoff
+    cutoff = now - datetime.timedelta(hours=WINDOW_HOURS)
+    search_date = (cutoff - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
+    return f'(SINCE {search_date})', cutoff
+
+
+def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, offline_skip=None, window_desc=None):
+    """실행 종료 텔레그램 텍스트를 만든다.
+
+    - init: 간단한 백필 완료 통지만(이상·오프라인 라인 없음 — 대량 백필의 4096자 폭주 방지).
+    - cron: 기존 일일 요약(수집/이상/오프라인 + 상세 라인).
+    alert_lines/offline_lines는 이미 HTML 이스케이프된 문자열 목록으로 받는다.
+    """
+    if mode == 'init':
+        rng = f" (범위: {window_desc})" if window_desc else ""
+        return "\n".join([
+            f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
+            f"신규 적재 {count}건{rng}",
+        ])
+    alert_lines = alert_lines or []
+    offline_lines = offline_lines or []
+    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
+    lines = [
+        f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
+        f"수집 {count}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
+    ]
+    if alert_lines:
+        lines.append("\n⚠️ <b>이상 감지</b>")
+        lines.extend(alert_lines)
+    if offline_lines:
+        lines.append("\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>")
+        lines.extend(offline_lines)
+    return "\n".join(lines)
+
+
 # ─── 환경/인증 ───
 if gspread is not None:
     class LimitedBackOffHTTPClient(gspread.BackOffHTTPClient):
@@ -466,7 +536,8 @@ def record_last_run(doc, now):
 
 
 # ─── 메인 프로세스 ───
-def process_emails():
+def process_emails(mode='cron', since=None):
+    # mode: 'cron'(일상 수집) 또는 'init'(백필). since: init의 시작일(date) 또는 None(전체).
     # --- 시트 연결 및 장비스펙 로드 ---
     gc = get_gspread_client()
     doc = open_doc(gc)
@@ -512,12 +583,15 @@ def process_emails():
     mail.select('inbox')
 
     now = datetime.datetime.now(KST)
-    cutoff_time = now - datetime.timedelta(hours=WINDOW_HOURS)
-    # IMAP SINCE는 날짜 단위 필터라 정밀 필터는 아래 mail_dt 비교가 담당. 시간대 오차 대비 하루 여유.
-    search_date = (cutoff_time - datetime.timedelta(days=1)).strftime('%d-%b-%Y')
-    _, data = mail.search(None, f'(SINCE {search_date})')
+    # 수집 창은 모드에 따라 결정된다(cron=최근 WINDOW_HOURS / init+since=그 날부터 / init 전체=모든 메일).
+    # IMAP SINCE는 날짜 단위 필터라 정밀 필터는 아래 mail_dt 비교(cutoff)가 담당. cutoff=None이면 시각 필터 없음.
+    search_criteria, cutoff_time = resolve_window(mode, since, now)
+    _, data = mail.search(None, search_criteria)
 
-    print(f"🔎 {cutoff_time.strftime('%Y-%m-%d %H:%M')}(한국시간) 이후 heartbeat 메일 수집 중...")
+    if cutoff_time is not None:
+        print(f"🔎 {cutoff_time.strftime('%Y-%m-%d %H:%M')}(한국시간) 이후 heartbeat 메일 수집 중...")
+    else:
+        print("🔎 메일함 전체 heartbeat 수집 중 (init 전체 백필)...")
 
     # 1차: 헤더만 훑어서 대상 메일 선별 (BODY.PEEK: 다른 메일의 읽음 표시를 건드리지 않음)
     # 연결 수준 오류(abort/타임아웃)는 메일별 except가 삼키면 안 된다 — 남은 메일마다 60초씩
@@ -540,8 +614,8 @@ def process_emails():
                 if 'heartbeat' not in subject.lower():
                     continue
                 mail_dt = parse_mail_dt(hdr.get('Date'))
-                if mail_dt is None or mail_dt < cutoff_time:
-                    continue
+                if mail_dt is None or (cutoff_time is not None and mail_dt < cutoff_time):
+                    continue  # cutoff=None(init 전체)이면 시각 하한 없이 모든 heartbeat 통과
                 serial = parse_serial(subject)
                 if serial and mail_dt.date() == now.date():
                     seen_serials.add(serial)  # 중복 여부와 무관하게 '오늘 살아있음'은 기록
@@ -597,11 +671,12 @@ def process_emails():
                 if serial != 'UNKNOWN' and curr_mb > 0 and (not last or mail_dt.date() >= last[0]):
                     last_mb_map[serial] = (mail_dt.date(), curr_mb)  # 같은 실행 안의 다음 메일도 올바른 직전값을 보게
 
-                # 임계값 알림 판정
-                metrics = {k.lower(): v for k, v in values.items()}
-                for desc, label, val in check_thresholds(metrics):
-                    alert_lines.append(
-                        f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
+                # 임계값 알림 판정 (cron 전용 — init 대량 백필은 과거 위반이 매 건 쌓여 4096자 폭주하므로 억제)
+                if mode == 'cron':
+                    metrics = {k.lower(): v for k, v in values.items()}
+                    for desc, label, val in check_thresholds(metrics):
+                        alert_lines.append(
+                            f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
 
                 def cell(v):
                     return v if v is not None else ''  # 못 찾은 값은 가짜 0 대신 빈칸으로
@@ -637,31 +712,25 @@ def process_emails():
     # --- 오프라인 감지: 등록된 시리얼인데 오늘 heartbeat가 안 온 장비 ---
     # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로
     # 9시 30분(한국시간) 이후 실행에서만, 그리고 메일 확인이 온전했던 실행에서만 판정한다.
+    # init 백필은 과거 데이터라 '오늘' 기준 오프라인 판정이 맥락에 안 맞아 cron에서만 판정한다.
+    offline_lines = []
     offline_skip = None
-    if fetch_error is not None or header_errors:
-        offline_skip = f"판정 생략(메일 확인 실패 {header_errors}건)" if fetch_error is None else "판정 생략(연결 오류)"
-    elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
-        offline_skip = "판정 생략(9시 30분 이전 실행)"
-    if offline_skip:
-        offline = []
-        print(f"ℹ️ 오프라인 감지: {offline_skip}")
-    else:
-        offline = sorted(set(spec_map.keys()) - seen_serials)
-    offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
+    if mode == 'cron':
+        if fetch_error is not None or header_errors:
+            offline_skip = f"판정 생략(메일 확인 실패 {header_errors}건)" if fetch_error is None else "판정 생략(연결 오류)"
+        elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
+            offline_skip = "판정 생략(9시 30분 이전 실행)"
+        if offline_skip:
+            offline = []
+            print(f"ℹ️ 오프라인 감지: {offline_skip}")
+        else:
+            offline = sorted(set(spec_map.keys()) - seen_serials)
+        offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
 
-    # --- 텔레그램 일일 요약 전송 ---
-    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
-    summary = [
-        f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
-        f"수집 {len(all_final_data)}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
-    ]
-    if alert_lines:
-        summary.append("\n⚠️ <b>이상 감지</b>")
-        summary.extend(alert_lines)
-    if offline_lines:
-        summary.append("\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>")
-        summary.extend(offline_lines)
-    send_telegram("\n".join(summary))
+    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=백필 완료 통지) ---
+    window_desc = ('전체' if since is None else f'{since}~') if mode == 'init' else None
+    send_telegram(build_run_notice(
+        mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc))
 
     record_last_run(doc, now)
 
@@ -681,9 +750,14 @@ if __name__ == '__main__':
     if '--test-telegram' in sys.argv:
         sys.exit(0 if send_test_message() else 1)
 
+    try:
+        run_mode, run_since = parse_cli(sys.argv[1:])
+    except ValueError as e:
+        fail(f"❌ 실행 인자 오류: {e}")
+
     require_env('NAVER_ID', 'NAVER_PW', 'SHEET_ID')
     try:
-        process_emails()
+        process_emails(run_mode, run_since)
     except SystemExit:
         raise
     except Exception as e:
