@@ -40,6 +40,11 @@ run [29482544596](https://github.com/hscha7366-coder/DIA/actions/runs/2948254459
 로그 "🚀 총 93건 업데이트 완료!" · 시트 검증 **RawData 895 → 988행(+93)**,
 07-16이 6행 → 96행. '실행상태' = 2026-07-16 17:11. **파싱 수정 없음 — 코드 무변경.**
 
+resync+dedup 검증: done — 2026-07-16 f87f182를 main에 푸시(예약 재동기화 워크어라운드),
+직후 cron 재실행 [29483254358](https://github.com/hscha7366-coder/DIA/actions/runs/29483254358) → success,
+로그 "📭 새로 기록할 메일이 없습니다". 시트 **988행 그대로**, MessageID 987개 전부 고유(중복 0).
+→ 내일 예약 실행이 오늘 적재분을 중복 기록하지 않음이 증명됨(dedup 정상).
+
 split: done — 무알림 실패 모드는 별도 피처로 분리:
 [collection-liveness-watchdog/spec.md](../collection-liveness-watchdog/spec.md) (Status: draft).
 새 동작 추가라 bugfix 단일 전환 범위 밖 → `/feature` plan 게이트 필요.
