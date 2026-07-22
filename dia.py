@@ -77,13 +77,37 @@ THRESHOLDS = [
 ]
 
 
-def send_telegram(text):
-    """텔레그램 봇으로 메시지를 보낸다. 성공하면 True. 토큰/chat_id가 없으면 조용히 건너뛴다."""
-    token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
-    chat_id = (os.environ.get('TG_CHAT_ID') or '').strip()
-    if not token or not chat_id:
-        print("⚠️ TG_BOT_TOKEN / TG_CHAT_ID 미설정 → 텔레그램 알림 건너뜀")
-        return False
+TG_MSG_LIMIT = 4096  # 텔레그램 sendMessage 텍스트 최대 길이(자). 넘으면 400 too long으로 통째 거부된다.
+
+
+def telegram_chunks(text, limit=TG_MSG_LIMIT):
+    """text를 limit 이하 조각들로 나눈다. 되도록 줄(\\n) 경계에서 자르고,
+    한 줄 자체가 limit를 넘으면 그 줄만 강제로 잘라 유실·무한루프를 막는다.
+
+    한도를 넘긴 메시지를 통째 거부당하지 않게 하는 안전망. 빈 문자열은 빈 리스트를 돌려준다.
+    """
+    chunks = []
+    cur = ''
+    for line in text.split('\n'):
+        while len(line) > limit:            # 한 줄 자체가 한도 초과 → 강제 분할
+            if cur:
+                chunks.append(cur)
+                cur = ''
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = line if not cur else cur + '\n' + line
+        if len(candidate) > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = candidate
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _send_telegram_api(token, chat_id, text):
+    """텔레그램 sendMessage 한 통 전송. 성공하면 True. (호출부가 4096자 이하 조각을 넘긴다)"""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = urllib.parse.urlencode({
         'chat_id': chat_id,
@@ -95,10 +119,9 @@ def send_telegram(text):
         req = urllib.request.Request(url, data=payload)
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
-        print("📨 텔레그램 알림 전송 완료")
         return True
     except urllib.error.HTTPError as e:
-        # 텔레그램은 실패 사유를 본문에 담아준다 (예: chat not found, Unauthorized)
+        # 텔레그램은 실패 사유를 본문에 담아준다 (예: chat not found, message is too long)
         detail = ''
         try:
             detail = e.read().decode(errors='ignore')
@@ -109,6 +132,28 @@ def send_telegram(text):
     except Exception as e:
         print(f"⚠️ 텔레그램 전송 실패: {e}")
         return False
+
+
+def send_telegram(text):
+    """텔레그램 봇으로 메시지를 보낸다. 4096자를 넘으면 줄 경계로 나눠 여러 통 전송한다.
+
+    모든 조각이 성공해야 True. 토큰/chat_id가 없으면 조용히 건너뛴다.
+    """
+    token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
+    chat_id = (os.environ.get('TG_CHAT_ID') or '').strip()
+    if not token or not chat_id:
+        print("⚠️ TG_BOT_TOKEN / TG_CHAT_ID 미설정 → 텔레그램 알림 건너뜀")
+        return False
+    chunks = telegram_chunks(text)
+    if not chunks:
+        return True  # 보낼 내용이 없으면 성공으로 간주(빈 메시지는 애초에 안 보냄)
+    ok = True
+    for c in chunks:  # all()은 단락 평가라 앞 조각 실패 시 뒤를 안 보낸다 — 전부 시도한다
+        if not _send_telegram_api(token, chat_id, c):
+            ok = False
+    if ok:
+        print("📨 텔레그램 알림 전송 완료" + (f" ({len(chunks)}통 분할)" if len(chunks) > 1 else ""))
+    return ok
 
 
 def fail(message):
@@ -428,41 +473,64 @@ def resolve_window(mode, since, now):
     return f'(SINCE {search_date})', cutoff
 
 
-def build_run_notice(mode, now, count, alert_lines=None, offline_lines=None, offline_skip=None,
-                     window_desc=None, partial=False):
-    """실행 종료 텔레그램 텍스트를 만든다.
+def build_init_notice(now, count, window_desc=None, partial=False):
+    """init 백필 종료 통지 텍스트 한 통. (이상·오프라인 라인 없음 — 대량 백필의 4096자 폭주 방지)
 
-    - init: 간단한 백필 완료 통지만(이상·오프라인 라인 없음 — 대량 백필의 4096자 폭주 방지).
-    - cron: 기존 일일 요약(수집/이상/오프라인 + 상세 라인). '수집 N건'은 사실이라 partial과 무관.
-    partial=True(중간 연결 오류 등 부분 실패)면 init은 '완료' 대신 '중단' 통지를 낸다 —
+    partial=True(중간 연결 오류 등 부분 실패)면 '완료' 대신 '중단' 통지를 낸다 —
     미완성 백필이 완료로 오인되어 운영자가 재실행을 놓치지 않게.
-    alert_lines/offline_lines는 이미 HTML 이스케이프된 문자열 목록으로 받는다.
     """
-    if mode == 'init':
-        rng = f" (범위: {window_desc})" if window_desc else ""
-        if partial:
-            return "\n".join([
-                f"⚠️ <b>DIA init 백필 중단</b> ({now.strftime('%Y-%m-%d')})",
-                f"{count}건 적재 · 일부 메일을 기록하지 못함 — 로그 확인, 일시적 원인이면 재실행 시 채워집니다{rng}",
-            ])
+    rng = f" (범위: {window_desc})" if window_desc else ""
+    if partial:
         return "\n".join([
-            f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
-            f"신규 적재 {count}건{rng}",
+            f"⚠️ <b>DIA init 백필 중단</b> ({now.strftime('%Y-%m-%d')})",
+            f"{count}건 적재 · 일부 메일을 기록하지 못함 — 로그 확인, 일시적 원인이면 재실행 시 채워집니다{rng}",
         ])
-    alert_lines = alert_lines or []
-    offline_lines = offline_lines or []
-    offline_txt = f"오프라인 {offline_skip}" if offline_skip else f"오프라인 {len(offline_lines)}건"
-    lines = [
-        f"📊 <b>DIA 일일 수집</b> ({now.strftime('%Y-%m-%d')})",
-        f"수집 {count}건 · 이상 {len(alert_lines)}건 · {offline_txt}",
-    ]
-    if alert_lines:
-        lines.append("\n⚠️ <b>이상 감지</b>")
-        lines.extend(alert_lines)
-    if offline_lines:
-        lines.append("\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>")
-        lines.extend(offline_lines)
-    return "\n".join(lines)
+    return "\n".join([
+        f"🗄️ <b>DIA init 백필 완료</b> ({now.strftime('%Y-%m-%d')})",
+        f"신규 적재 {count}건{rng}",
+    ])
+
+
+def build_offline_message(offline_devices, date=''):
+    """오프라인 장비를 '거래처명 시리얼' 한 줄씩 담은 통합 메시지(문자열 1개)를 만든다.
+
+    자르지 않는다 — 4096자를 넘으면 send_telegram이 telegram_chunks로 여러 통에 나눠 보낸다.
+    offline_devices: (거래처명, 시리얼) 튜플 리스트.
+    """
+    n = len(offline_devices)
+    header = f"🔌 <b>오프라인 (오늘 heartbeat 없음)</b> ({date}) · {n}대"
+    body_lines = [f"{html_lib.escape(str(name))} {html_lib.escape(str(serial))}"
+                  for name, serial in offline_devices]
+    return header + "\n" + "\n".join(body_lines) if body_lines else header
+
+
+def build_alert_messages(alert_groups, offline_devices=None, now=None, offline_skip=None, thresholds=None):
+    """cron 알림을 '임계값 종류별 개별 메시지' 리스트로 만든다. 걸린 것만 담고, 없으면 빈 리스트.
+
+    임계값 8종 중 걸린 종류마다 1통씩(THRESHOLDS 순서 유지) — '3개 걸리면 3통'.
+    오프라인은 `거래처명 시리얼`을 모은 통합 메시지(있고 offline_skip이 아닐 때). 임계값·오프라인 어느
+    메시지든 4096자를 넘으면 send_telegram이 telegram_chunks로 줄 단위로 나눠 여러 통에 보낸다(자르지 않음).
+
+    - alert_groups: {임계값 설명(desc) → 장비 라인 리스트}. 라인은 이미 HTML 이스케이프됨.
+    - offline_devices: (거래처명, 시리얼) 튜플 리스트.
+    """
+    if thresholds is None:
+        thresholds = THRESHOLDS
+    alert_groups = alert_groups or {}
+    date = now.strftime('%Y-%m-%d') if now else ''
+    msgs = []
+    emitted = set()
+    for _field, _op, _limit, desc in thresholds:
+        if desc in emitted:
+            continue  # 같은 설명을 쓰는 임계값이 여럿이어도 한 통으로
+        emitted.add(desc)
+        lines = alert_groups.get(desc)
+        if lines:
+            msgs.append(f"⚠️ <b>{html_lib.escape(desc)}</b> ({date}) · {len(lines)}대\n"
+                        + "\n".join(lines))
+    if offline_devices and not offline_skip:
+        msgs.append(build_offline_message(offline_devices, date))
+    return msgs
 
 
 def equipment_rows_to_add(existing_serials, this_run_serials, spec_map_keys, name_map, header):
@@ -686,7 +754,7 @@ def process_emails(mode='cron', since=None):
     candidates = []
     seen_serials = set()   # 오늘(한국시간) heartbeat가 온 시리얼 — 오프라인 감지용
     all_final_data = []
-    alert_lines = []
+    alert_groups = {}   # 임계값 설명(desc) → 걸린 장비 라인 리스트. cron 종류별 개별 메시지용.
     run_seen_ids = set()
     header_errors = 0
     body_errors = 0
@@ -763,12 +831,13 @@ def process_emails(mode='cron', since=None):
                 if serial != 'UNKNOWN' and curr_mb > 0 and (not last or mail_dt.date() >= last[0]):
                     last_mb_map[serial] = (mail_dt.date(), curr_mb)  # 같은 실행 안의 다음 메일도 올바른 직전값을 보게
 
-                # 임계값 알림 판정 (cron 전용 — init 대량 백필은 과거 위반이 매 건 쌓여 4096자 폭주하므로 억제)
+                # 임계값 알림 판정 (cron 전용 — init 대량 백필은 과거 위반이 매 건 쌓여 폭주하므로 억제).
+                # 임계값 종류(desc)별로 장비 라인을 모아 종류마다 개별 메시지로 보낸다('3개 걸리면 3통').
                 if mode == 'cron':
                     metrics = {k.lower(): v for k, v in values.items()}
                     for desc, label, val in check_thresholds(metrics):
-                        alert_lines.append(
-                            f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} — {desc} ({label}={val})")
+                        alert_groups.setdefault(desc, []).append(
+                            f"• [{html_lib.escape(str(name))}] {html_lib.escape(serial)} ({label}={val})")
 
                 def cell(v):
                     return v if v is not None else ''  # 못 찾은 값은 가짜 0 대신 빈칸으로
@@ -827,7 +896,7 @@ def process_emails(mode='cron', since=None):
     # 아침 heartbeat(9시께)가 도착하기 전에 수동 실행하면 전 장비가 오프라인으로 오탐되므로
     # 9시 30분(한국시간) 이후 실행에서만, 그리고 메일 확인이 온전했던 실행에서만 판정한다.
     # init 백필은 과거 데이터라 '오늘' 기준 오프라인 판정이 맥락에 안 맞아 cron에서만 판정한다.
-    offline_lines = []
+    offline_devices = []   # (거래처명, 시리얼) 튜플 — 오프라인 통합 메시지용
     offline_skip = None
     if mode == 'cron':
         if fetch_error is not None or header_errors:
@@ -835,19 +904,24 @@ def process_emails(mode='cron', since=None):
         elif now.timetz().replace(tzinfo=None) < datetime.time(9, 30):
             offline_skip = "판정 생략(9시 30분 이전 실행)"
         if offline_skip:
-            offline = []
             print(f"ℹ️ 오프라인 감지: {offline_skip}")
         else:
-            offline = sorted(set(spec_map.keys()) - seen_serials)
-        offline_lines = [f"• [{html_lib.escape(str(spec_map[s]['name']))}] {html_lib.escape(s)}" for s in offline]
+            offline_serials = sorted(set(spec_map.keys()) - seen_serials)
+            offline_devices = [(spec_map[s]['name'], s) for s in offline_serials]
 
-    # --- 텔레그램 통지 전송 (cron=일일 요약 / init=완료 또는 불완전 시 중단 통지) ---
+    # --- 텔레그램 통지 전송 ---
+    # init: 완료/중단 통지 한 통(이상·오프라인 억제). cron: 걸린 알람만 임계값 종류별 개별 메시지로.
     # 연결 오류든 헤더/본문 스킵이든 일부 메일을 놓쳤으면 init이 '백필 완료'로 오인되지 않게 '중단'을 보낸다.
     incomplete = run_incomplete(fetch_error, header_errors, body_errors)
-    window_desc = ('전체' if since is None else f'{since}~') if mode == 'init' else None
-    send_telegram(build_run_notice(
-        mode, now, len(all_final_data), alert_lines, offline_lines, offline_skip, window_desc,
-        partial=incomplete))
+    if mode == 'init':
+        window_desc = '전체' if since is None else f'{since}~'
+        send_telegram(build_init_notice(now, len(all_final_data), window_desc, partial=incomplete))
+    else:  # cron: 걸린 알람(임계값 종류별 + 오프라인)만. 없으면 아무것도 안 보낸다(무음).
+        messages = build_alert_messages(alert_groups, offline_devices, now, offline_skip)
+        for msg in messages:
+            send_telegram(msg)
+        if not messages:
+            print("🔕 걸린 알람이 없어 텔레그램을 보내지 않습니다.")
 
     record_last_run(doc, now)
 

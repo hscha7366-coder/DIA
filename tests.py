@@ -5,12 +5,12 @@ from email.message import EmailMessage
 
 from dia import (
     BASE_TEMP, COL_MB, COL_MSGID, COL_SERIAL, COLUMNS, FIELDS, FW_PATTERN, KST,
-    MCDP_PATTERN, THRESHOLDS, WINDOW_HOURS,
+    MCDP_PATTERN, THRESHOLDS, TG_MSG_LIMIT, WINDOW_HOURS,
     check_thresholds, compute_usage, decode_subject, dedup_key, extract_raw, extract_value,
     get_body, html_to_text, parse_fields, parse_mail_dt, parse_name_from_body, parse_serial,
     parse_sheet_date, parse_spec, pick_name, build_spec_map,
-    parse_cli, resolve_window, build_run_notice, equipment_rows_to_add,
-    raw_header_matches, run_incomplete, unrecordable,
+    parse_cli, resolve_window, build_init_notice, build_alert_messages, build_offline_message,
+    telegram_chunks, equipment_rows_to_add, raw_header_matches, run_incomplete, unrecordable,
 )
 
 failures = []
@@ -260,30 +260,83 @@ full_crit, full_cut = resolve_window('init', None, rw_now)
 check("init 전체 cutoff None(모든 메일 통과)", full_cut, None)
 check("init 전체 검색 = ALL", full_crit, 'ALL')
 
-# ── build_run_notice: init 완료 통지(억제) vs cron 일일 요약 ──
+# ── build_init_notice: init 완료 통지(이상·오프라인 억제) ──
 brn_now = datetime.datetime(2026, 7, 15, 10, 0, tzinfo=KST)
-init_notice = build_run_notice('init', brn_now, 342, window_desc='전체')
+init_notice = build_init_notice(brn_now, 342, window_desc='전체')
 check("init 통지: 백필 완료 문구", '백필 완료' in init_notice, True)
 check("init 통지: 신규 적재 건수", '342건' in init_notice, True)
 check("init 통지: 범위 표시", '전체' in init_notice, True)
 check("init 통지: 이상 감지 라인 없음(억제)", '이상 감지' in init_notice, False)
 check("init 통지: 오프라인 라인 없음(억제)", '오프라인' in init_notice, False)
-cron_notice = build_run_notice('cron', brn_now, 8,
-                               alert_lines=['• [A] X — CD 0.1 (CD=0.12)'], offline_lines=['• [B] Y'])
-check("cron 통지: 일일 수집 제목", '일일 수집' in cron_notice, True)
-check("cron 통지: 요약 라인", '수집 8건 · 이상 1건 · 오프라인 1건' in cron_notice, True)
-check("cron 통지: 이상 감지 섹션", '이상 감지' in cron_notice, True)
-check("cron 통지: 오프라인 섹션", '오프라인 (오늘 heartbeat 없음)' in cron_notice, True)
-check("cron 통지: offline_skip 표시",
-      '오프라인 판정 생략(연결 오류)' in build_run_notice('cron', brn_now, 0, offline_skip='판정 생략(연결 오류)'), True)
 # 부분 실패(중간 연결 오류) init은 '완료'로 오인되지 않게 '중단' 통지를 낸다 (structure gate S-1)
-init_partial = build_run_notice('init', brn_now, 5, window_desc='전체', partial=True)
+init_partial = build_init_notice(brn_now, 5, window_desc='전체', partial=True)
 check("init 부분실패: '백필 완료' 문구 없음", '백필 완료' in init_partial, False)
 check("init 부분실패: 중단 표시", '중단' in init_partial, True)
 check("init 부분실패: 재실행 안내", '재실행' in init_partial, True)
 check("init 부분실패: 적재 건수 표시", '5건' in init_partial, True)
 check("init 성공(partial=False)은 완료 통지",
-      '백필 완료' in build_run_notice('init', brn_now, 5, window_desc='전체', partial=False), True)
+      '백필 완료' in build_init_notice(brn_now, 5, window_desc='전체', partial=False), True)
+
+# ── build_alert_messages: 걸린 임계값 종류별 개별 메시지(최대 8통) + 오프라인 별도 1통 ──
+# 판정 로직처럼 여기도 고정 목록으로 검증한다(실제 THRESHOLDS 값 변경에 테스트가 안 깨지게).
+AM_THRESH = [('ro', '>=', 3500, 'RO 3500h'), ('cd', '>=', 0.1, 'CD 0.1'), ('co', '>=', 30, 'CO 30')]
+am_now = datetime.datetime(2026, 7, 20, 10, 0, tzinfo=KST)
+# 3종 중 2종(CD, RO)만 걸림 → 정확히 2통, THRESHOLDS 순서(RO 먼저) 유지
+two = build_alert_messages({'CD 0.1': ['• [A] X (CD=0.12)', '• [B] Y (CD=0.2)'], 'RO 3500h': ['• [C] Z (RO=3600)']},
+                           offline_devices=None, now=am_now, thresholds=AM_THRESH)
+check("걸린 종류 수만큼 메시지(2종→2통)", len(two), 2)
+check("메시지 순서는 THRESHOLDS 순서(RO 먼저)", ('RO 3500h' in two[0], 'CD 0.1' in two[1]), (True, True))
+check("종류 메시지에 대수 표기", '· 1대' in two[0] and '· 2대' in two[1], True)
+check("해당 종류의 장비 라인 포함", '• [A] X (CD=0.12)' in two[1], True)
+check("안 걸린 종류(CO)는 메시지 없음", any('CO 30' in m for m in two), False)
+check("걸린 것 없으면 빈 리스트(무음)", build_alert_messages({}, None, am_now, thresholds=AM_THRESH), [])
+# 오프라인은 '거래처명 시리얼'을 모은 통합 1통. offline_skip이면 생략.
+off = build_alert_messages({}, offline_devices=[('리더스검진센터', '2605C26')], now=am_now, thresholds=AM_THRESH)
+check("오프라인만 있으면 1통", len(off), 1)
+check("오프라인 통합 메시지: 헤더+대수", '오프라인 (오늘 heartbeat 없음)' in off[0] and '· 1대' in off[0], True)
+check("오프라인 통합 메시지: 거래처명+시리얼 포함", '리더스검진센터 2605C26' in off[0], True)
+check("offline_skip이면 오프라인 메시지 생략",
+      build_alert_messages({}, offline_devices=[('A', 'X')], now=am_now, offline_skip='판정 생략', thresholds=AM_THRESH), [])
+# 임계값 3종 + 오프라인 다 걸리면 4통 (오프라인은 여러 대여도 통합 1통)
+full = build_alert_messages({'RO 3500h': ['• a'], 'CD 0.1': ['• b'], 'CO 30': ['• c']},
+                            offline_devices=[('A', 'X'), ('B', 'Y')], now=am_now, thresholds=AM_THRESH)
+check("3종 + 오프라인 → 4통", len(full), 4)
+check("오프라인 통은 여러 대를 한 통에", full[3].count('\n') >= 2 and '· 2대' in full[3], True)
+
+# ── build_offline_message: 통합 메시지(자르지 않음). 4096자 넘으면 send_telegram이 나눠 보냄 ──
+small = build_offline_message([('리더스검진센터', '2605C26'), ('용인명주병원', '2618C23')], '2026-07-20')
+check("오프라인 통합: 대수 헤더", '· 2대' in small, True)
+check("오프라인 통합: 두 장비 모두 한 통에", '리더스검진센터 2605C26' in small and '용인명주병원 2618C23' in small, True)
+check("오프라인 통합: 한 통(4096 이하)", len(small) <= TG_MSG_LIMIT, True)
+check("오프라인 통합: 청킹 안 됨(1통)", len(telegram_chunks(small)), 1)
+# 아주 많아 4096을 넘으면 '자르지 않고' telegram_chunks가 여러 통으로 나눈다 — 전 장비 보존
+huge = build_offline_message([('거래처명이조금길수있음병원', '%04dC99' % i) for i in range(600)], '2026-07-20')
+check("오프라인 대량: 헤더 대수는 전체(600)", '· 600대' in huge, True)
+check("오프라인 대량: 자르지 않음(…외 없음)", '…외' in huge, False)
+check("오프라인 대량: 처음·중간·마지막 장비 모두 보존",
+      all(('%04dC99' % i) in huge for i in (0, 300, 599)), True)
+hc = telegram_chunks(huge)
+check("오프라인 대량: 여러 통으로 분할", len(hc) > 1, True)
+check("오프라인 대량: 각 통 4096 이하", all(len(c) <= TG_MSG_LIMIT for c in hc), True)
+check("오프라인 대량: 분할해도 전 장비 보존(합치면 원본)", "\n".join(hc), huge)
+check("빈 오프라인은 헤더만", build_offline_message([], '2026-07-20').endswith('· 0대'), True)
+
+# ── telegram_chunks: 4096자 초과 시 줄 경계 분할(통째 거부 방지 안전망) ──
+check("빈 문자열 → 빈 리스트", telegram_chunks(""), [])
+check("짧은 메시지는 1통 그대로", telegram_chunks("hello\nworld"), ["hello\nworld"])
+check("한도 이하면 안 쪼갬", len(telegram_chunks("x" * TG_MSG_LIMIT)), 1)
+# 여러 줄이 한도를 넘으면 여러 통으로, 각 통은 한도 이하
+many = "\n".join(["• line %03d" % i for i in range(1000)])  # 충분히 김
+mc = telegram_chunks(many)
+check("긴 메시지는 여러 통으로", len(mc) > 1, True)
+check("각 조각은 한도 이하", all(len(c) <= TG_MSG_LIMIT for c in mc), True)
+check("분할해도 내용 보존(줄 합치면 원본)", "\n".join("\n".join(mc).split("\n")), many)
+# 한 줄 자체가 한도를 넘으면 그 줄을 강제 분할(무한루프·유실 방지)
+long_line = "y" * (TG_MSG_LIMIT * 2 + 5)
+lc = telegram_chunks(long_line)
+check("초장문 한 줄도 강제 분할", len(lc) >= 2, True)
+check("강제 분할 각 조각도 한도 이하", all(len(c) <= TG_MSG_LIMIT for c in lc), True)
+check("강제 분할 내용 보존", "".join(lc), long_line)
 
 # ── equipment_rows_to_add: 장비설정 미등록 시리얼 자동 등록 행 (reconciliation) ──
 # 두 원천(existing_serials, this_run_serials)을 합쳐 spec_map에 없는 것만 행 생성.
