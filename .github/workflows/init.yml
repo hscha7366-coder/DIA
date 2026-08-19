@@ -50,16 +50,14 @@ jobs:
           printf '%s' "$GCP_JSON" > credentials.json
 
       - name: Run init backfill
-        # 스텝 타임아웃은 잡 타임아웃(무음 취소)과 달리 '실패'로 처리돼 아래 failure() 알림이 발동한다
-        # (백필이 행에 걸려도 무음 실패가 안 됨). 대량 백필이라 넉넉히 잡되, 받은편지함이 매우 크면
+        # 스텝 타임아웃은 잡 타임아웃(무음 취소)과 달리 '실패'로 처리돼 워크플로우가 빨간 X로 남는다
+        # (백필이 행에 걸려도 success로 오인되지 않음). 대량 백필이라 넉넉히 잡되, 받은편지함이 매우 크면
         # since로 범위를 좁혀 이 안에 끝내라.
         timeout-minutes: 60
         env:
           NAVER_ID: ${{ secrets.NAVER_ID }}
           NAVER_PW: ${{ secrets.NAVER_PW }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           # since는 env로 받아 셸 주입을 막는다. dia.py의 parse_cli가 형식을 검증(무효면 fail-fast).
           SINCE: ${{ inputs.since }}
         run: |
@@ -69,18 +67,3 @@ jobs:
             python dia.py --init
           fi
 
-      # 어느 스텝이든 실패하면 텔레그램으로 알린다. init 스크립트도 자체 알림을 보내므로 2통이 갈 수 있다(이중 안전망).
-      - name: Notify failure (Telegram)
-        if: failure()
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: |
-          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
-            curl -sS --fail --max-time 20 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -d chat_id="${TG_CHAT_ID}" \
-              --data-urlencode text="🚨 DIA init 백필 실패 (${{ github.repository }}) — Actions 탭에서 로그를 확인하세요. 고친 뒤 다시 Run workflow 하면 이미 적재된 메일은 건너뜁니다." \
-              > /dev/null || echo "텔레그램 전송 실패 (HTTP 오류 — 봇 토큰/chat_id 확인 필요)"
-          else
-            echo "TG 시크릿 미설정 — 텔레그램 실패 알림 건너뜀"
-          fi

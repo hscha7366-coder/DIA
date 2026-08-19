@@ -303,7 +303,7 @@ full = build_alert_messages({'RO 3500h': ['• a'], 'CD 0.1': ['• b'], 'CO 30'
 check("3종 + 오프라인 → 4통", len(full), 4)
 check("오프라인 통은 여러 대를 한 통에", full[3].count('\n') >= 2 and '· 2대' in full[3], True)
 
-# ── build_offline_message: 통합 메시지(자르지 않음). 4096자 넘으면 send_telegram이 나눠 보냄 ──
+# ── build_offline_message: 통합 메시지(자르지 않음). 길이 제한 채널이면 telegram_chunks가 나눈다 ──
 small = build_offline_message([('리더스검진센터', '2605C26'), ('용인명주병원', '2618C23')], '2026-07-20')
 check("오프라인 통합: 대수 헤더", '· 2대' in small, True)
 check("오프라인 통합: 두 장비 모두 한 통에", '리더스검진센터 2605C26' in small and '용인명주병원 2618C23' in small, True)

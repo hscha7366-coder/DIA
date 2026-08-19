@@ -6,12 +6,9 @@ import html as html_lib
 import email
 import imaplib
 import datetime
-import urllib.request
-import urllib.parse
-import urllib.error
 try:
     import gspread
-except ImportError:  # 로컬에서 텔레그램 점검(--test-telegram/--chat-id)만 할 땐 gspread 없이도 임포트되게
+except ImportError:  # tests.py가 순수 함수만 검증할 땐 gspread 없이도 임포트되게
     gspread = None
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -55,9 +52,9 @@ MCDP_PATTERN = r'\bMCDP\b\s*[:=]?\s*(\d+)'
 FW_PATTERN = r'(DIA\d+\s+V\.[\d.]+\s+\d{1,2}/\d{1,2}/\d{2,4}\s+\([0-9A-Fa-f]+\))'
 
 # =========================================================
-#  텔레그램 알림 설정
+#  임계값 설정
 # =========================================================
-# 알림을 걸 수치 임계값 목록. (필드, 비교, 기준값, 설명)
+# 감지할 수치 임계값 목록. (필드, 비교, 기준값, 설명)
 #   비교 '>=' : 값이 기준값 이상이면 알림
 #   비교 '<=' : 값이 기준값 이하이면 알림
 # 필드로 쓸 수 있는 이름: evb, ro, hpp, pf, mb, ff, uv, tot, co, cd, int, wt
@@ -106,60 +103,12 @@ def telegram_chunks(text, limit=TG_MSG_LIMIT):
     return chunks
 
 
-def _send_telegram_api(token, chat_id, text):
-    """텔레그램 sendMessage 한 통 전송. 성공하면 True. (호출부가 4096자 이하 조각을 넘긴다)"""
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode({
-        'chat_id': chat_id,
-        'text': text,
-        'parse_mode': 'HTML',
-        'disable_web_page_preview': 'true',
-    }).encode()
-    try:
-        req = urllib.request.Request(url, data=payload)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            resp.read()
-        return True
-    except urllib.error.HTTPError as e:
-        # 텔레그램은 실패 사유를 본문에 담아준다 (예: chat not found, message is too long)
-        detail = ''
-        try:
-            detail = e.read().decode(errors='ignore')
-        except Exception:
-            pass
-        print(f"⚠️ 텔레그램 전송 실패(HTTP {e.code}): {detail or e}")
-        return False
-    except Exception as e:
-        print(f"⚠️ 텔레그램 전송 실패: {e}")
-        return False
-
-
-def send_telegram(text):
-    """텔레그램 봇으로 메시지를 보낸다. 4096자를 넘으면 줄 경계로 나눠 여러 통 전송한다.
-
-    모든 조각이 성공해야 True. 토큰/chat_id가 없으면 조용히 건너뛴다.
-    """
-    token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
-    chat_id = (os.environ.get('TG_CHAT_ID') or '').strip()
-    if not token or not chat_id:
-        print("⚠️ TG_BOT_TOKEN / TG_CHAT_ID 미설정 → 텔레그램 알림 건너뜀")
-        return False
-    chunks = telegram_chunks(text)
-    if not chunks:
-        return True  # 보낼 내용이 없으면 성공으로 간주(빈 메시지는 애초에 안 보냄)
-    ok = True
-    for c in chunks:  # all()은 단락 평가라 앞 조각 실패 시 뒤를 안 보낸다 — 전부 시도한다
-        if not _send_telegram_api(token, chat_id, c):
-            ok = False
-    if ok:
-        print("📨 텔레그램 알림 전송 완료" + (f" ({len(chunks)}통 분할)" if len(chunks) > 1 else ""))
-    return ok
-
-
 def fail(message):
-    """설정 오류 등으로 더 진행할 수 없을 때: 로그 + 텔레그램 알림 + 종료."""
+    """설정 오류 등으로 더 진행할 수 없을 때: 로그 + 비정상 종료.
+
+    종료 코드 1이 워크플로우를 실패로 표시해 Actions 탭에서 원인을 확인하게 한다.
+    """
     print(message)
-    send_telegram(f"🚨 <b>DIA 수집 중단</b>\n<code>{html_lib.escape(message)}</code>")
     sys.exit(1)
 
 
@@ -177,56 +126,6 @@ def check_thresholds(metrics, thresholds=None):
         elif op == '<=' and val <= limit:
             hits.append((desc, field.upper(), val))
     return hits
-
-
-def print_chat_ids():
-    """TG_BOT_TOKEN으로 getUpdates를 조회해 최근 대화의 chat_id를 출력한다 (--chat-id).
-
-    봇과의 대화창을 열어 아무 메시지나 한 번 보낸 뒤 실행하면 여기에 chat_id가 뜬다.
-    """
-    token = (os.environ.get('TG_BOT_TOKEN') or '').strip()
-    if not token:
-        print("❌ TG_BOT_TOKEN이 없습니다. .env에 봇 토큰을 넣고 `set -a && source .env && set +a` 후 다시 실행하세요.")
-        sys.exit(1)
-    try:
-        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=15) as resp:
-            data = json.load(resp)
-    except urllib.error.HTTPError as e:
-        print(f"❌ getUpdates 실패(HTTP {e.code}) — 봇 토큰이 맞는지 확인하세요.")
-        sys.exit(1)
-    except Exception as e:
-        print(f"❌ getUpdates 실패: {e}")
-        sys.exit(1)
-    if not data.get('ok'):
-        print(f"❌ 텔레그램 응답 오류: {data}")
-        sys.exit(1)
-    chats = {}
-    for upd in data.get('result', []):
-        msg = upd.get('message') or upd.get('channel_post') or {}
-        chat = msg.get('chat') or {}
-        if 'id' in chat:
-            chats[chat['id']] = chat.get('title') or chat.get('username') or chat.get('first_name') or ''
-    if not chats:
-        print("ℹ️ 최근 업데이트가 없습니다. 봇 대화창에서 아무 메시지나 한 번 보낸 뒤 다시 실행하세요.")
-        print("   (그룹으로 받으려면 봇을 그룹에 추가하고 그 그룹에 메시지를 보내세요.)")
-        return
-    print("✅ 발견된 chat_id (아래 값을 .env의 TG_CHAT_ID에 넣으세요):")
-    for cid, name in chats.items():
-        print(f"   TG_CHAT_ID={cid}    ← {name}")
-
-
-def send_test_message():
-    """실제 일일 요약과 같은 형식의 샘플 메시지를 보낸다 (--test-telegram)."""
-    sample = "\n".join([
-        "📊 <b>DIA 일일 수집</b> (테스트)",
-        "수집 8건 · 이상 1건 · 오프라인 0건",
-        "\n⚠️ <b>이상 감지</b>",
-        "• [리더스검진센터] 2130C43 — CD(처리수 전도도) 0.1 uS/cm 이상 (CD=0.12)",
-        "\n🔌 <b>오프라인 (오늘 heartbeat 없음)</b>",
-        "• [예시거래처] TEST-0000",
-        "\n<i>dia.py --test-telegram 테스트 메시지입니다.</i>",
-    ])
-    return send_telegram(sample)
 
 
 # ─── 순수 함수 (tests.py에서 검증) ───
@@ -494,7 +393,7 @@ def build_init_notice(now, count, window_desc=None, partial=False):
 def build_offline_message(offline_devices, date=''):
     """오프라인 장비를 '거래처명 시리얼' 한 줄씩 담은 통합 메시지(문자열 1개)를 만든다.
 
-    자르지 않는다 — 4096자를 넘으면 send_telegram이 telegram_chunks로 여러 통에 나눠 보낸다.
+    자르지 않는다 — 길이 제한이 있는 채널로 보낼 때는 호출부가 telegram_chunks로 나누면 된다.
     offline_devices: (거래처명, 시리얼) 튜플 리스트.
     """
     n = len(offline_devices)
@@ -508,8 +407,8 @@ def build_alert_messages(alert_groups, offline_devices=None, now=None, offline_s
     """cron 알림을 '임계값 종류별 개별 메시지' 리스트로 만든다. 걸린 것만 담고, 없으면 빈 리스트.
 
     임계값 8종 중 걸린 종류마다 1통씩(THRESHOLDS 순서 유지) — '3개 걸리면 3통'.
-    오프라인은 `거래처명 시리얼`을 모은 통합 메시지(있고 offline_skip이 아닐 때). 임계값·오프라인 어느
-    메시지든 4096자를 넘으면 send_telegram이 telegram_chunks로 줄 단위로 나눠 여러 통에 보낸다(자르지 않음).
+    오프라인은 `거래처명 시리얼`을 모은 통합 메시지(있고 offline_skip이 아닐 때). 어느 메시지도
+    길이로 자르지 않는다 — 길이 제한이 있는 채널이면 호출부가 telegram_chunks로 나눈다.
 
     - alert_groups: {임계값 설명(desc) → 장비 라인 리스트}. 라인은 이미 HTML 이스케이프됨.
     - offline_devices: (거래처명, 시리얼) 튜플 리스트.
@@ -909,24 +808,16 @@ def process_emails(mode='cron', since=None):
             offline_serials = sorted(set(spec_map.keys()) - seen_serials)
             offline_devices = [(spec_map[s]['name'], s) for s in offline_serials]
 
-    # --- 텔레그램 통지 전송 ---
-    # init: 완료/중단 통지 한 통(이상·오프라인 억제). cron: 걸린 알람만 임계값 종류별 개별 메시지로.
-    # 연결 오류든 헤더/본문 스킵이든 일부 메일을 놓쳤으면 init이 '백필 완료'로 오인되지 않게 '중단'을 보낸다.
+    # 이번 실행이 온전했는지 판정 — 아래 종료 코드 분기가 이 값으로 갈린다.
+    # 알림 전송 경로는 제거됐다. 감지 결과(alert_groups·offline_devices)와 메시지 빌더
+    # (build_alert_messages·build_offline_message·build_init_notice)는 남아 있지만
+    # 현재 소비하는 곳이 없다 — 다른 알림 채널을 붙일 때 여기서 다시 배선하면 된다.
     incomplete = run_incomplete(fetch_error, header_errors, body_errors)
-    if mode == 'init':
-        window_desc = '전체' if since is None else f'{since}~'
-        send_telegram(build_init_notice(now, len(all_final_data), window_desc, partial=incomplete))
-    else:  # cron: 걸린 알람(임계값 종류별 + 오프라인)만. 없으면 아무것도 안 보낸다(무음).
-        messages = build_alert_messages(alert_groups, offline_devices, now, offline_skip)
-        for msg in messages:
-            send_telegram(msg)
-        if not messages:
-            print("🔕 걸린 알람이 없어 텔레그램을 보내지 않습니다.")
 
     record_last_run(doc, now)
 
     if fetch_error is not None:
-        # 수집분은 기록했지만 일부 메일을 처리하지 못했다 — 실패로 표시해 알림 경로를 태운다.
+        # 수집분은 기록했지만 일부 메일을 처리하지 못했다 — 워크플로우를 실패로 표시해 드러낸다.
         # 놓친 메일은 다음 실행의 48시간 창이 자동으로 메꾼다.
         print(f"❌ 연결 오류로 일부 메일을 처리하지 못했습니다: {fetch_error}")
         sys.exit(1)
@@ -939,13 +830,6 @@ def process_emails(mode='cron', since=None):
 
 # --- 실제 실행부 ---
 if __name__ == '__main__':
-    # 로컬 점검용 서브커맨드 (메일 수집 없이 텔레그램만 확인)
-    if '--chat-id' in sys.argv:
-        print_chat_ids()
-        sys.exit(0)
-    if '--test-telegram' in sys.argv:
-        sys.exit(0 if send_test_message() else 1)
-
     try:
         run_mode, run_since = parse_cli(sys.argv[1:])
     except ValueError as e:
@@ -956,12 +840,8 @@ if __name__ == '__main__':
         process_emails(run_mode, run_since)
     except SystemExit:
         raise
-    except Exception as e:
+    except Exception:
         import traceback
         traceback.print_exc()
-        # 스크립트가 제대로 못 돌면 텔레그램으로도 알린다
-        send_telegram(
-            "🚨 <b>DIA 스크립트 오류</b>\n"
-            f"<code>{html_lib.escape(str(e)[:800])}</code>"
-        )
+        # 종료 코드 1로 워크플로우를 실패 표시해, Actions 탭에서 스택트레이스를 보게 한다.
         sys.exit(1)
