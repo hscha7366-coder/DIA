@@ -1,6 +1,9 @@
 # ADR 0003 — cron 텔레그램을 임계값 종류별 개별 알림으로 분리
 
-- Status: Accepted (2026-07-22)
+- Status: Superseded (2026-08-19) — 텔레그램 전송 계층을 제거하면서 이 결정의 전송 부분은 무효가 됐다.
+  임계값 종류별로 메시지를 나누는 **구성 방식**(`build_alert_messages`·`build_offline_message`)과
+  `telegram_chunks` 청킹 함수는 코드에 그대로 남아 있으나 호출되지 않는다. 새 알림 채널을 붙일 때
+  이 문서의 1·2·3번 결정을 그 채널의 길이 제한에 맞춰 다시 검토할 것.
 - Context: 운영 중 텔레그램 무음 장애 진단에서 도출
 
 ## Context

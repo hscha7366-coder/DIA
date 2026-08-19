@@ -31,18 +31,19 @@ GitHub Actions 워크플로우로 구성된다. 이 문서는 코드·이슈·�
   이 dedup 덕분에 넓은 창으로 다시 돌려도 **누락분만** 추가된다(init 백필의 핵심).
 - **init 백필** — 메일함 전체(또는 `since` 이후)를 한 번에 파싱해 누락분을 적재하는 1회성 수동 실행.
   일일 리포트 부작용은 억제한다. → [[adr-0001-init-cron-split]].
-- **cron 수집** — 매일 스케줄로 도는 일상 수집. **걸린 알람만** 텔레그램으로 보낸다(요약 통지 없음).
-- **임계값 알림 / 오프라인 감지** — cron의 두 모니터링. `THRESHOLDS`(누적 카운터 경보)와
+- **cron 수집** — 매일 스케줄로 도는 일상 수집. 알림 전송 경로는 제거됐고, 실행 성공/실패는
+  워크플로우 상태와 시트 `실행상태` 탭으로 확인한다.
+- **임계값 감지 / 오프라인 감지** — cron의 두 모니터링. `THRESHOLDS`(누적 카운터 경보)와
   `장비설정 시리얼 − 오늘 heartbeat 온 시리얼`. 백필 맥락엔 부적합해 init에서는 끈다.
-  **알림은 임계값 종류별로 개별 메시지**를 보낸다(`build_alert_messages`, 8종 중 걸린 종류마다 1통 +
-  오프라인 통합 `거래처명 시리얼`). 어느 메시지든 4096자를 넘으면 `telegram_chunks`가 줄 단위로 나눠
-  여러 통에 보내(자르지 않음) 통째 거부(HTTP 400 too long)를 막는다.
-  → [[adr-0003-per-threshold-telegram-alerts]].
+  판정 결과는 `alert_groups`(임계값 설명 → 걸린 장비 라인)와 `offline_devices`에 모이고,
+  메시지 빌더(`build_alert_messages`·`build_offline_message`·`build_init_notice`)가 그대로 남아 있다.
+  **다만 전송 채널이 없어 현재 이 빌더들을 소비하는 곳은 없다** — 새 채널을 붙일 때 여기서 배선한다.
+  → [[adr-0003-per-threshold-telegram-alerts]] (전송 계층 제거로 무효).
 
 ## 구조 한눈에
 
 `process_emails()` 단일 진입점: 시트 연결 → `장비설정`/`RawData` 로드(spec_map·seen_ids·last_mb_map·
 legacy_pairs) → 네이버 IMAP 검색(수집 창) → 2-pass(헤더 선별 → 시간순 본문 파싱 → 사용량 계산) →
-`RawData` append → (cron) 임계값 종류별·오프라인 개별 알림 텔레그램(걸린 것만) → 실행상태 기록.
+`RawData` append → 장비설정 reconciliation → (cron) 임계값·오프라인 감지 → 실행상태 기록.
 
 순수 함수는 `tests.py`가 무의존성 assertion으로 검증한다(파싱·계산이 깨지면 실적재 전에 막힌다).
